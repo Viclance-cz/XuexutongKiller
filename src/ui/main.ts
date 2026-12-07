@@ -830,9 +830,6 @@ function renderLogsView(): string {
 
 function render(): void {
   if (!appEl) return;
-  if (!state.config.onboardingCompleted || state.activeTab === 'settings') {
-    readDraftInputs(false);
-  }
   const onboarded = state.config.onboardingCompleted;
   const platformLabel = getPlatformLabel(state.runtimeStatus.platform);
 
