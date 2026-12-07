@@ -1,22 +1,21 @@
 # Viclance的无敌学习助手 (Viclance Learning Assistant)
 
-> 基于 Chrome/Edge Manifest V3 的课程学习辅助扩展，面向 **超星学习通 (`*.chaoxing.com`)** 与 **U校园 (`*.unipus.cn`)**，提供全自动 FSM 任务调度、视频学习、加密字体多模态测验答题、虚拟麦克风口语辅助及双模态自愈恢复能力。
+> 基于 Chrome/Edge Manifest V3 的课程学习辅助扩展，面向 **超星学习通 (`*.chaoxing.com`)** 与 **U校园 (`*.unipus.cn`)**，提供全自动 FSM 任务调度、视频学习、加密字体多模态测验答题及双模态自愈恢复能力。
 
 ---
 
 ## 核心特性
 
-- **七态有限状态机（FSM）与防跳过保护**  
-  `IDLE → NAVIGATING → VIDEO_PLAYING / QUIZ_SOLVING / VOICE_SOLVING → RECOVERING → COMPLETED`。  
+- **六态有限状态机（FSM）与防跳过保护**  
+  `IDLE → NAVIGATING → VIDEO_PLAYING / QUIZ_SOLVING → RECOVERING → COMPLETED`。  
   弱网加载等待（`15s` iframe/字体/图片就绪检测）、同页多任务点逐项完成判定、非学习页自动待命，且重试超限时**安全停机而不跳过未完成任务点**。
-- **实时视频托管与原生安全倍速**  
-  自动静音启动播放、侧边栏实时同步视频进度条与剩余时长；仅在原生控件支持且用户显式开启时启用安全倍速。
-- **双通道 AI 答题 + 加密字体视觉识图 + 本地题库缓存**  
+- **实时视频托管、学习通安全倍速与 U校园自动最高倍速**  
+  自动静音启动播放、侧边栏实时同步视频进度条与剩余时长；学习通默认 1x 最安全并支持原生安全倍速；U校园自动调节至当前播放器最高可用倍速。
+- **双通道 AI 答题 + 加密字体视觉识图 + 音视频配套随机直答 + 本地缓存**  
   - 常规题目走高速纯文本通道（DeepSeek / Gemini / GLM / 自定义 OpenAI 兼容端点）。
   - 检测到学习通 `.font-cxsecret` 加密字体自动切换视觉通道截图识图作答；无可用视觉通道时强制进入「只填不交」安全模式防止乱码误提交。
+  - U校园音视频配套练习题自动按题型随机生成合规作答，评论/讨论区页面自动跳过，并支持自动关闭「我知道了」提示弹窗。
   - 原生支持火山方舟 `/api/v3/responses` 与思考禁用参数（`thinking: { type: 'disabled' }`）、敏感词/空 JSON 极简协议自动重试、测验提交状态服务端确认、以及 **500 题本地存储缓存**。
-- **虚拟麦克风口语辅助（U校园）**  
-  集成 Edge Neural TTS 与自定义 `/audio/speech` TTS，在 `MAIN` 世界安全劫持并注入虚拟麦克风流。
 - **双模态 DOM 蒸馏与动态选择器热修复**  
   精简生成带 `[xczId]` 锚点的视口 DOM 骨架配合页面截图进行异常诊断与热修复持久化。
 
@@ -66,9 +65,9 @@ bun run pack
 ├── src/
 │   ├── types/contracts.ts      # 全局接口、消息协议与 FSM 类型契约
 │   ├── adapters/               # 平台适配器（学习通 / U校园）
-│   ├── background/             # Service Worker、LLM 安全代理与 TTS 服务
+│   ├── background/             # Service Worker 与 LLM 安全代理
 │   ├── content/                # FSM 引擎、AI 解题、双模态自愈与消息桥接
-│   ├── inject/                 # MAIN 世界防检测与虚拟麦克风注入
+│   ├── inject/                 # MAIN 世界防检测注入
 │   ├── ui/                     # Popup & SidePanel 控制台界面
 │   └── utils/                  # DOM 蒸馏、拟人化操作、题库缓存、日志与存储
 ├── tests/                      # Bun 单元测试套件

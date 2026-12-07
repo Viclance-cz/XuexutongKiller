@@ -84,29 +84,15 @@ export interface VisionChannelConfig extends ChannelConfig {
   reuseTextChannel: boolean;
 }
 
-export type TtsProviderType = 'edge' | 'custom';
-
-export interface TtsConfig {
-  provider: TtsProviderType;
-  edgeVoice: string;
-  edgeRate: string;
-  customBaseUrl?: string;
-  customApiKey?: string;
-  customModel?: string;
-  customVoice?: string;
-}
-
 export interface AutomationSwitches {
   /** 一键全自动托管总开关 */
   masterEnabled: boolean;
-  /** 调试模式：只填写答案或预览口语，不执行最终提交 */
+  /** 调试模式：只填写答案，不执行最终提交 */
   debugDryRun: boolean;
   /** 模块化开关：视频学习 */
   enableVideo: boolean;
   /** 模块化开关：客观题作答 */
   enableQuiz: boolean;
-  /** 模块化开关：口语虚拟麦克风辅助 */
-  enableVoice: boolean;
   /** 模块化开关：双模态异常自愈 */
   enableSelfHealing: boolean;
   /** 是否允许用户在检测到原生倍速控件可用时手动开启安全倍速（默认 false，强制 1x） */
@@ -129,7 +115,6 @@ export interface ExtensionConfig {
   onboardingCompleted: boolean;
   textLLM: ChannelConfig;
   visionLLM: VisionChannelConfig;
-  tts: TtsConfig;
   switches: AutomationSwitches;
   healing: SelfHealingLimits;
 }
@@ -145,11 +130,10 @@ export type FsmState =
   | 'NAVIGATING'
   | 'VIDEO_PLAYING'
   | 'QUIZ_SOLVING'
-  | 'VOICE_SOLVING'
   | 'RECOVERING'
   | 'COMPLETED';
 
-export type TaskType = 'VIDEO' | 'QUIZ' | 'VOICE' | 'READING' | 'UNKNOWN';
+export type TaskType = 'VIDEO' | 'QUIZ' | 'READING' | 'UNKNOWN';
 
 export type NodeStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed';
 
@@ -222,6 +206,8 @@ export interface QuizQuestion {
   blankCount?: number;
   /** 若检测到疑似加密字体乱码，标记为 true 以触发双模态视觉识图 */
   hasEncryptedFontSuspect?: boolean;
+  /** 音视频配套题目无需调用大模型时标记为 true，按题型随机作答 */
+  preferRandomFill?: boolean;
   rawContainerSelector?: string;
 }
 
@@ -233,16 +219,6 @@ export interface QuizAnswer {
   textAnswers?: string[];
   confidence?: number;
   reasoning?: string;
-}
-
-export interface VoiceTaskPayload {
-  taskId: string;
-  promptText: string;
-  referenceText?: string;
-  minDurationSec?: number;
-  maxDurationSec?: number;
-  recordButtonSelector?: string;
-  stopButtonSelector?: string;
 }
 
 // ============================================================================
@@ -313,9 +289,7 @@ export type KnownSelectorKey =
   | 'unipus.nextButton'
   | 'unipus.nodeListItem'
   | 'unipus.videoPlayer'
-  | 'unipus.quizSubmitButton'
-  | 'unipus.voiceRecordButton'
-  | 'unipus.voiceStopButton';
+  | 'unipus.quizSubmitButton';
 
 export type SelectorKey = KnownSelectorKey | (string & {});
 
@@ -367,7 +341,7 @@ export interface HealingOutcome {
 }
 
 // ============================================================================
-// 6. LLM / VLM / TTS 安全代理契约
+// 6. LLM / VLM 安全代理契约
 // ============================================================================
 
 export type ChatMessageRole = 'system' | 'user' | 'assistant';
@@ -415,22 +389,6 @@ export interface LlmProxyResponse {
   error?: string;
 }
 
-export interface TtsProxyRequest {
-  text: string;
-  voice?: string;
-  rate?: string;
-  language?: 'en' | 'zh';
-}
-
-export interface TtsProxyResponse {
-  ok: boolean;
-  /** Base64 编码音频数据，保障 MV3 runtime.sendMessage JSON 序列化安全 */
-  audioBase64?: string;
-  mimeType?: string;
-  durationMs?: number;
-  error?: string;
-}
-
 // ============================================================================
 // 7. 平台适配器统一接口 (Worker C & Worker D)
 // ============================================================================
@@ -451,8 +409,6 @@ export interface AdapterTaskResult {
   data?: Record<string, unknown>;
 }
 
-export type VoiceSynthesizerFn = (spokenText: string) => Promise<ArrayBuffer>;
-
 export interface ILearningAdapter {
   readonly platform: PlatformId;
   matches(url: string): boolean;
@@ -462,10 +418,6 @@ export interface ILearningAdapter {
   handleVideo(options: VideoHandleOptions): Promise<AdapterTaskResult>;
   extractQuiz(): Promise<QuizQuestion[]>;
   fillQuiz(answers: QuizAnswer[], options: { dryRun: boolean }): Promise<AdapterTaskResult>;
-  handleVoiceTask(
-    synthesizer: VoiceSynthesizerFn,
-    options: { dryRun: boolean },
-  ): Promise<AdapterTaskResult>;
   isCurrentTaskCompleted?(): Promise<boolean>;
   hasRemainingTasksOnCurrentPage?(): Promise<boolean>;
   isAutoStartPage?(url: string): boolean;
@@ -538,7 +490,6 @@ export type RuntimeMessage =
       type: 'LLM_TEST_CONNECTION';
       payload: { channel: ChannelConfig; testVision?: boolean };
     }
-  | { type: 'TTS_SYNTHESIZE'; payload: TtsProxyRequest }
   | {
       type: 'CAPTURE_VISIBLE_TAB';
       payload?: { format?: 'jpeg' | 'png'; quality?: number };
@@ -562,7 +513,6 @@ export interface RuntimeResponseMap {
     modelUsed: string;
     message: string;
   };
-  TTS_SYNTHESIZE: TtsProxyResponse;
   CAPTURE_VISIBLE_TAB: {
     ok: boolean;
     dataUrl?: string;
@@ -588,31 +538,6 @@ export interface RuntimeResponseMap {
 }
 
 export type MainBridgeMessage =
-  | {
-      namespace: typeof BRIDGE_NAMESPACE;
-      kind: 'PUSH_VIRTUAL_MIC_AUDIO';
-      requestId: string;
-      audioBase64: string;
-      mimeType: string;
-    }
-  | {
-      namespace: typeof BRIDGE_NAMESPACE;
-      kind: 'CLEAR_VIRTUAL_MIC_AUDIO';
-      requestId: string;
-    }
-  | {
-      namespace: typeof BRIDGE_NAMESPACE;
-      kind: 'VIRTUAL_MIC_ACK';
-      requestId: string;
-      ok: boolean;
-      durationMs?: number;
-      error?: string;
-    }
-  | {
-      namespace: typeof BRIDGE_NAMESPACE;
-      kind: 'VIRTUAL_MIC_PLAYBACK_ENDED';
-      requestId: string;
-    }
   | {
       namespace: typeof BRIDGE_NAMESPACE;
       kind: 'ANTI_DETECT_SET_ENABLED';

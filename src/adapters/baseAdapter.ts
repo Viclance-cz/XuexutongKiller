@@ -230,7 +230,7 @@ export async function applySafeNativePlaybackRate(
   targetRate: number,
   logger?: ILogger,
 ): Promise<number> {
-  const clamped = Math.max(1, Math.min(2, targetRate));
+  const clamped = Math.max(1, Math.min(4, targetRate));
   if (clamped <= 1.01) return 1;
 
   const rateBtn = doc.querySelector('button.vjs-playback-rate');
@@ -243,7 +243,6 @@ export async function applySafeNativePlaybackRate(
     menuRoot.querySelectorAll('ul.vjs-menu-content li.vjs-menu-item[role="menuitemradio"]'),
   );
   if (menuItems.length === 0) {
-    // 例如 U校园采样中 ul.vjs-menu-content 为空，不强制修改 playbackRate
     logger?.debug('未检测到可用的原生倍速菜单项，保持 1x 安全倍速');
     return 1;
   }
@@ -253,12 +252,18 @@ export async function applySafeNativePlaybackRate(
     const match = /(\d+(?:\.\d+)?)\s*x/i.exec(normalizeText(item.textContent));
     if (!match?.[1]) continue;
     const rate = Number.parseFloat(match[1]);
-    if (Number.isNaN(rate) || rate < 1 || rate > 2) continue;
+    if (Number.isNaN(rate) || rate < 1 || rate > clamped) continue;
+    if (clamped > 2) {
+      if (!bestItem || rate > bestItem.rate) {
+        bestItem = { el: item, rate };
+      }
+      continue;
+    }
     if (Math.abs(rate - clamped) < 0.05) {
       bestItem = { el: item, rate };
       break;
     }
-    if (!bestItem && rate <= clamped && rate > 1) {
+    if ((!bestItem || rate > bestItem.rate) && rate <= clamped && rate > 1) {
       bestItem = { el: item, rate };
     }
   }
@@ -334,6 +339,7 @@ export async function driveVideoPlayback(params: {
   isAlreadyCompleted: () => boolean;
   onTick?: () => Promise<void>;
   logger?: ILogger;
+  forceMaxPlaybackRate?: boolean;
 }): Promise<AdapterTaskResult> {
   const {
     video,
@@ -344,6 +350,7 @@ export async function driveVideoPlayback(params: {
     isAlreadyCompleted,
     onTick,
     logger,
+    forceMaxPlaybackRate,
   } = params;
 
   if (isAlreadyCompleted()) {
@@ -362,8 +369,19 @@ export async function driveVideoPlayback(params: {
 
   await tryStartVideo(video, videoDoc, playTrigger);
 
-  if (options.allowSafePlaybackRate && options.preferredPlaybackRate > 1) {
-    await applySafeNativePlaybackRate(videoDoc, options.preferredPlaybackRate, logger);
+  let enforcedRate = 1;
+  if (forceMaxPlaybackRate) {
+    const nativeMax = await applySafeNativePlaybackRate(videoDoc, 4, logger);
+    enforcedRate = Math.max(nativeMax, 2);
+    if (video.playbackRate < enforcedRate) {
+      try {
+        video.playbackRate = enforcedRate;
+      } catch {
+        // Ignore if player rejects rate override
+      }
+    }
+  } else if (options.allowSafePlaybackRate && options.preferredPlaybackRate > 1) {
+    enforcedRate = await applySafeNativePlaybackRate(videoDoc, options.preferredPlaybackRate, logger);
   }
 
   const initial = buildVideoProgressInfo(video);
@@ -376,6 +394,14 @@ export async function driveVideoPlayback(params: {
   while (!options.signal?.aborted) {
     if (onTick) {
       await onTick();
+    }
+
+    if (forceMaxPlaybackRate && video.playbackRate < enforcedRate) {
+      try {
+        video.playbackRate = enforcedRate;
+      } catch {
+        // Ignore if player rejects rate override
+      }
     }
 
     if (isAlreadyCompleted()) {

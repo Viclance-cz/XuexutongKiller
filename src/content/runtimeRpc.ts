@@ -4,8 +4,6 @@ import type {
   LlmProxyResponse,
   RuntimeMessage,
   RuntimeResponseMap,
-  TtsProxyRequest,
-  TtsProxyResponse,
 } from '@/types/contracts';
 
 export async function sendRuntimeMessage<T extends RuntimeMessage['type']>(
@@ -16,10 +14,6 @@ export async function sendRuntimeMessage<T extends RuntimeMessage['type']>(
 
 export async function requestLlm(payload: LlmProxyRequest): Promise<LlmProxyResponse> {
   return await sendRuntimeMessage({ type: 'LLM_REQUEST', payload });
-}
-
-export async function requestTts(payload: TtsProxyRequest): Promise<TtsProxyResponse> {
-  return await sendRuntimeMessage({ type: 'TTS_SYNTHESIZE', payload });
 }
 
 export async function captureVisibleTab(

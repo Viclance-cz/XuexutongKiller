@@ -61,7 +61,6 @@ const FSM_META_MAP: Record<FsmState, FsmStateMeta> = {
   NAVIGATING: { label: '切换节点中', tone: 'blue' },
   VIDEO_PLAYING: { label: '视频学习中', tone: 'emerald' },
   QUIZ_SOLVING: { label: '智能答题中', tone: 'blue' },
-  VOICE_SOLVING: { label: '口语录音中', tone: 'emerald' },
   RECOVERING: { label: '双模态自愈中', tone: 'amber' },
   COMPLETED: { label: '全部完成', tone: 'emerald' },
 };

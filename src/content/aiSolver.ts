@@ -1,4 +1,4 @@
-import { captureVisibleTab, requestLlm, requestTts } from '@/content/runtimeRpc';
+import { captureVisibleTab, requestLlm } from '@/content/runtimeRpc';
 import { extractJsonBlock } from '@/content/selfHealing';
 import type {
   ChatContentPart,
@@ -6,9 +6,7 @@ import type {
   PlatformId,
   QuizAnswer,
   QuizQuestion,
-  VoiceSynthesizerFn,
 } from '@/types/contracts';
-import { base64ToArrayBuffer } from '@/utils/audioCodec';
 import { createLogger } from '@/utils/logger';
 import { getCachedQuizAnswers, saveCachedQuizAnswers } from '@/utils/quizCache';
 
@@ -112,6 +110,88 @@ function isSensitiveContentError(message: string): boolean {
   return /OutputTextSensitiveContentDetected|sensitive|content_filter|BadRequest/i.test(message);
 }
 
+const RANDOM_FILL_WORDS = [
+  'important',
+  'interesting',
+  'helpful',
+  'useful',
+  'different',
+  'popular',
+  'meaningful',
+  'positive',
+] as const;
+
+const RANDOM_SUMMARY_SENTENCES = [
+  'The speaker mainly shares personal experiences and practical viewpoints on this topic, supporting them with clear examples.',
+  'The material introduces the key background and main ideas around everyday life and communication, highlighting practical takeaways.',
+  'In this clip, the speaker explains how daily habits and thoughtful perspectives contribute to a more balanced and rewarding life.',
+] as const;
+
+function pickRandomItem<T>(items: readonly T[]): T {
+  return items[Math.floor(Math.random() * items.length)]!;
+}
+
+/**
+ * 为音视频配套题目按题型随机生成符合格式约束的作答，无需调用大模型
+ */
+export function generateRandomQuizAnswer(q: QuizQuestion): QuizAnswer {
+  const labels = q.options.map((o) => o.label.trim().toUpperCase()).filter(Boolean);
+  const fallbackLabels = labels.length > 0 ? labels : ['A', 'B', 'C', 'D'];
+
+  if (q.type === 'multiple_choice') {
+    if (labels.length === 1) {
+      return { questionId: q.id, type: q.type, selectedLabels: [labels[0]!] };
+    }
+    const pool = [...new Set(fallbackLabels)];
+    const minCount = Math.min(2, pool.length);
+    const maxCount = Math.min(3, pool.length);
+    const pickCount = minCount + Math.floor(Math.random() * (maxCount - minCount + 1));
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j]!, pool[i]!];
+    }
+    return {
+      questionId: q.id,
+      type: q.type,
+      selectedLabels: pool.slice(0, pickCount).sort(),
+    };
+  }
+
+  if (q.type === 'single_choice' || q.type === 'true_false') {
+    return {
+      questionId: q.id,
+      type: q.type,
+      selectedLabels: [pickRandomItem(fallbackLabels)],
+    };
+  }
+
+  if (q.type === 'fill_blank') {
+    const count = Math.max(1, q.blankCount ?? 1);
+    const textAnswers = Array.from({ length: count }, () => pickRandomItem(RANDOM_FILL_WORDS));
+    return {
+      questionId: q.id,
+      type: q.type,
+      textAnswers,
+    };
+  }
+
+  if (labels.length > 0) {
+    return {
+      questionId: q.id,
+      type: q.type,
+      selectedLabels: [pickRandomItem(labels)],
+    };
+  }
+
+  const count = Math.max(1, q.blankCount ?? 1);
+  const textAnswers = Array.from({ length: count }, () => pickRandomItem(RANDOM_SUMMARY_SENTENCES));
+  return {
+    questionId: q.id,
+    type: q.type,
+    textAnswers,
+  };
+}
+
 export async function solveQuizDetailed(
   questions: QuizQuestion[],
   platform: PlatformId,
@@ -120,12 +200,37 @@ export async function solveQuizDetailed(
     return { answers: [], degradedOnEncryptedFont: false, routeUsed: 'text' };
   }
 
-  const cachedMap = await getCachedQuizAnswers(platform, questions);
-  const uncachedQuestions = questions.filter((q) => !cachedMap.has(q.id));
+  const randomAnswerById = new Map<string, QuizAnswer>();
+  const aiTargetQuestions: QuizQuestion[] = [];
+  for (const q of questions) {
+    if (q.preferRandomFill) {
+      randomAnswerById.set(q.id, generateRandomQuizAnswer(q));
+    } else {
+      aiTargetQuestions.push(q);
+    }
+  }
+
+  if (aiTargetQuestions.length === 0) {
+    const randomOnlyAnswers = questions
+      .map((q) => randomAnswerById.get(q.id))
+      .filter((a): a is QuizAnswer => a !== undefined);
+    logger.info('媒体配套题已按题型随机生成作答，跳过大模型调用', {
+      questionCount: questions.length,
+      answerCount: randomOnlyAnswers.length,
+    });
+    return {
+      answers: randomOnlyAnswers,
+      degradedOnEncryptedFont: false,
+      routeUsed: 'text',
+    };
+  }
+
+  const cachedMap = await getCachedQuizAnswers(platform, aiTargetQuestions);
+  const uncachedQuestions = aiTargetQuestions.filter((q) => !cachedMap.has(q.id));
 
   if (uncachedQuestions.length === 0) {
     const cachedAnswers = questions
-      .map((q) => cachedMap.get(q.id))
+      .map((q) => randomAnswerById.get(q.id) ?? cachedMap.get(q.id))
       .filter((a): a is QuizAnswer => a !== undefined);
     logger.info('命中本地题库缓存，跳过大模型调用', {
       questionCount: questions.length,
@@ -239,7 +344,7 @@ export async function solveQuizDetailed(
 
   const freshById = new Map(freshAnswers.map((a) => [a.questionId, a]));
   const answers: QuizAnswer[] = questions
-    .map((q) => freshById.get(q.id) ?? cachedMap.get(q.id))
+    .map((q) => randomAnswerById.get(q.id) ?? freshById.get(q.id) ?? cachedMap.get(q.id))
     .filter((a): a is QuizAnswer => a !== undefined);
 
   logger.info('AI 解题完成', {
@@ -269,53 +374,4 @@ export async function solveQuizWithLlm(
 ): Promise<QuizAnswer[]> {
   const res = await solveQuizDetailed(questions, platform);
   return res.answers;
-}
-
-export async function generateOralResponseText(
-  promptText: string,
-  language: 'en' | 'zh' = 'en',
-): Promise<string> {
-  const systemPrompt =
-    language === 'zh'
-      ? '你是一名参加在线英语/中文口语练习的大学生。请根据题目要求生成一段自然、口语化、可直接朗读的回答（60-120字）。不要包含 Markdown 标记、括号动作提示或多余标题。'
-      : 'You are a university student completing an online spoken English exercise. Generate one natural, fluent, ready-to-read spoken response (45-80 words). Output plain speech text only without markdown, bullet points, or stage directions.';
-
-  const res = await requestLlm({
-    route: 'text',
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: `Prompt:\n${promptText}` },
-    ],
-    temperature: 0.6,
-    maxTokens: 300,
-  });
-
-  if (!res.ok || !res.content.trim()) {
-    throw new Error(res.error ?? '口语文本生成失败');
-  }
-
-  return res.content.replace(/[*_`#]/g, '').replace(/\s+/g, ' ').trim();
-}
-
-export function createVoiceSynthesizer(language: 'en' | 'zh' = 'en'): VoiceSynthesizerFn {
-  return async (promptText: string): Promise<ArrayBuffer> => {
-    const hasCjk = /[\u4e00-\u9fff]/.test(promptText);
-    const effectiveLang = hasCjk ? language : 'en';
-    const spokenText = await generateOralResponseText(promptText, effectiveLang);
-    logger.info('已生成口语作答文本，准备合成语音', {
-      chars: spokenText.length,
-      language: effectiveLang,
-    });
-
-    const ttsRes = await requestTts({
-      text: spokenText,
-      language: effectiveLang,
-    });
-
-    if (!ttsRes.ok || !ttsRes.audioBase64) {
-      throw new Error(ttsRes.error ?? 'TTS 音频合成返回空结果');
-    }
-
-    return base64ToArrayBuffer(ttsRes.audioBase64);
-  };
 }

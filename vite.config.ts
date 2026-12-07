@@ -10,7 +10,7 @@ export default defineConfig({
     crx({
       manifest,
       contentScripts: {
-        standaloneFiles: ['src/inject/antiDetect.ts', 'src/inject/virtualMic.ts'],
+        standaloneFiles: ['src/inject/antiDetect.ts'],
       },
     }),
   ],

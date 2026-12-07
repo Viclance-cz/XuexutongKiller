@@ -7,7 +7,7 @@ import {
   extractChaoxingOptionsFromContainer,
   isChaoxingStudyUrl,
 } from '../src/adapters/chaoxingAdapter';
-import { isUnipusStudyUrl } from '../src/adapters/unipusAdapter';
+import { isUnipusDiscussionText, isUnipusStudyUrl } from '../src/adapters/unipusAdapter';
 import { STORAGE_KEYS } from '../src/types/contracts';
 
 function makeMockElement(opts: {
@@ -96,6 +96,12 @@ describe('Adapter routing', () => {
     expect(
       isUnipusStudyUrl('https://uai.unipus.cn/app/cmgt/resource-detail/?courseResourceId=1'),
     ).toBe(false);
+  });
+
+  test('detects Unipus discussion/comment pages accurately for automatic skip', () => {
+    expect(isUnipusDiscussionText('全部评论 (0条) 暂无任何评论 我来评论')).toBe(true);
+    expect(isUnipusDiscussionText('暂无任何评论')).toBe(true);
+    expect(isUnipusDiscussionText('1. Choose the best answer. A. Apple B. Banana')).toBe(false);
   });
 });
 

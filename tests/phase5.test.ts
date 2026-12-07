@@ -53,13 +53,12 @@ describe('UI stateHelpers', () => {
     expect(custom.visionLLM.reuseTextChannel).toBe(false);
   });
 
-  test('getFsmStateMeta returns labels and tones for all 7 FSM states', () => {
+  test('getFsmStateMeta returns labels and tones for all 6 FSM states', () => {
     const states: FsmState[] = [
       'IDLE',
       'NAVIGATING',
       'VIDEO_PLAYING',
       'QUIZ_SOLVING',
-      'VOICE_SOLVING',
       'RECOVERING',
       'COMPLETED',
     ];

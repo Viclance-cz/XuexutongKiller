@@ -537,7 +537,7 @@ function renderDashboardView(): string {
               ? `
             <div class="rounded-lg bg-slate-50 border border-slate-100 p-2 space-y-1.5">
               <div class="flex items-center justify-between">
-                <span class="text-[11px] text-slate-600">仅原生控件可用时开启安全倍速</span>
+                <span class="text-[11px] text-slate-600">仅原生控件可用时开启安全倍速 (U校园自动最高)</span>
                 ${renderToggleSwitch('sw-safe-rate', sw.allowSafePlaybackRate)}
               </div>
               <div class="flex items-center justify-between text-[11px] text-slate-600">
@@ -557,11 +557,6 @@ function renderDashboardView(): string {
           <div class="flex items-center justify-between">
             <span class="text-slate-700">自动客观题 / 填空作答</span>
             ${renderToggleSwitch('sw-quiz', sw.enableQuiz)}
-          </div>
-
-          <div class="flex items-center justify-between">
-            <span class="text-slate-700">虚拟麦克风口语辅助</span>
-            ${renderToggleSwitch('sw-voice', sw.enableVoice)}
           </div>
 
           <div class="flex items-center justify-between">
@@ -612,66 +607,12 @@ function renderDashboardView(): string {
 
 function renderSettingsView(): string {
   const cfg = state.draftConfig;
-  const isCustomTts = cfg.tts.provider === 'custom';
 
   return `
     <div class="flex-1 overflow-y-auto xcz-scroll p-3 space-y-3">
       <section class="rounded-xl border border-slate-200 bg-white p-3 space-y-3">
         <div class="text-xs font-semibold text-slate-900">大模型与视觉通道</div>
         ${renderPresetSection(cfg, false)}
-      </section>
-
-      <section class="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
-        <div class="text-xs font-semibold text-slate-900">口语语音合成 (TTS)</div>
-        <div class="grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            data-tts-provider="edge"
-            class="rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
-              !isCustomTts
-                ? 'border-blue-600 bg-blue-50 text-blue-900'
-                : 'border-slate-200 bg-white text-slate-700'
-            }"
-          >Edge TTS (免费默认)</button>
-          <button
-            type="button"
-            data-tts-provider="custom"
-            class="rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer ${
-              isCustomTts
-                ? 'border-blue-600 bg-blue-50 text-blue-900'
-                : 'border-slate-200 bg-white text-slate-700'
-            }"
-          >自定义 OpenAI TTS</button>
-        </div>
-
-        ${
-          !isCustomTts
-            ? `
-          <div class="grid grid-cols-2 gap-2">
-            <div>
-              <label class="block text-[11px] font-medium text-slate-700 mb-1">默认英语声线</label>
-              <input id="cfg-tts-edge-voice" type="text" value="${escapeHtml(cfg.tts.edgeVoice)}" class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs" />
-            </div>
-            <div>
-              <label class="block text-[11px] font-medium text-slate-700 mb-1">语速调节</label>
-              <input id="cfg-tts-edge-rate" type="text" value="${escapeHtml(cfg.tts.edgeRate)}" placeholder="+0%" class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs" />
-            </div>
-          </div>
-        `
-            : `
-          <div class="space-y-2">
-            <div>
-              <label class="block text-[11px] font-medium text-slate-700 mb-1">自定义 TTS BaseURL</label>
-              <input id="cfg-tts-custom-url" type="url" value="${escapeHtml(cfg.tts.customBaseUrl ?? '')}" placeholder="https://api.example.com/v1" class="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs" />
-            </div>
-            <div class="grid grid-cols-3 gap-2">
-              <input id="cfg-tts-custom-key" type="password" value="${escapeHtml(cfg.tts.customApiKey ?? '')}" placeholder="API Key" class="rounded-lg border border-slate-200 px-2 py-1.5 text-xs" />
-              <input id="cfg-tts-custom-model" type="text" value="${escapeHtml(cfg.tts.customModel ?? 'tts-1')}" placeholder="tts-1" class="rounded-lg border border-slate-200 px-2 py-1.5 text-xs" />
-              <input id="cfg-tts-custom-voice" type="text" value="${escapeHtml(cfg.tts.customVoice ?? 'alloy')}" placeholder="alloy" class="rounded-lg border border-slate-200 px-2 py-1.5 text-xs" />
-            </div>
-          </div>
-        `
-        }
       </section>
 
       <section class="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
@@ -874,20 +815,6 @@ function readDraftInputs(): void {
   if (visionBaseEl) state.draftConfig.visionLLM.baseUrl = visionBaseEl.value.trim();
   if (visionModelEl) state.draftConfig.visionLLM.model = visionModelEl.value.trim();
   if (visionKeyEl) state.draftConfig.visionLLM.apiKey = visionKeyEl.value.trim();
-
-  const edgeVoiceEl = document.getElementById('cfg-tts-edge-voice') as HTMLInputElement | null;
-  const edgeRateEl = document.getElementById('cfg-tts-edge-rate') as HTMLInputElement | null;
-  if (edgeVoiceEl) state.draftConfig.tts.edgeVoice = edgeVoiceEl.value.trim();
-  if (edgeRateEl) state.draftConfig.tts.edgeRate = edgeRateEl.value.trim();
-
-  const customTtsUrlEl = document.getElementById('cfg-tts-custom-url') as HTMLInputElement | null;
-  const customTtsKeyEl = document.getElementById('cfg-tts-custom-key') as HTMLInputElement | null;
-  const customTtsModelEl = document.getElementById('cfg-tts-custom-model') as HTMLInputElement | null;
-  const customTtsVoiceEl = document.getElementById('cfg-tts-custom-voice') as HTMLInputElement | null;
-  if (customTtsUrlEl) state.draftConfig.tts.customBaseUrl = customTtsUrlEl.value.trim();
-  if (customTtsKeyEl) state.draftConfig.tts.customApiKey = customTtsKeyEl.value.trim();
-  if (customTtsModelEl) state.draftConfig.tts.customModel = customTtsModelEl.value.trim();
-  if (customTtsVoiceEl) state.draftConfig.tts.customVoice = customTtsVoiceEl.value.trim();
 
   const healMaxEl = document.getElementById('cfg-heal-max') as HTMLInputElement | null;
   const healWatchdogEl = document.getElementById('cfg-heal-watchdog') as HTMLInputElement | null;
@@ -1156,15 +1083,6 @@ function bindEvents(): void {
     })();
   });
 
-  document.getElementById('sw-voice')?.addEventListener('click', () => {
-    void (async () => {
-      state.config = await saveConfig({
-        switches: { ...state.config.switches, enableVoice: !state.config.switches.enableVoice },
-      });
-      render();
-    })();
-  });
-
   document.getElementById('sw-healing')?.addEventListener('click', () => {
     void (async () => {
       state.config = await saveConfig({
@@ -1209,26 +1127,11 @@ function bindEvents(): void {
   });
 
   // Settings tab
-  document.querySelectorAll<HTMLButtonElement>('[data-tts-provider]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const provider = btn.dataset.ttsProvider as 'edge' | 'custom' | undefined;
-      if (!provider) return;
-      readDraftInputs();
-      state.draftConfig.tts.provider = provider;
-      render();
-    });
-  });
-
   document.getElementById('btn-save-settings')?.addEventListener('click', () => {
     readDraftInputs();
     const permText = requestOptionalOriginSync(state.draftConfig.textLLM.baseUrl);
-    const permTts =
-      state.draftConfig.tts.provider === 'custom' && state.draftConfig.tts.customBaseUrl
-        ? requestOptionalOriginSync(state.draftConfig.tts.customBaseUrl)
-        : null;
     void (async () => {
       if (permText) await permText;
-      if (permTts) await permTts;
       state.config = await saveConfig(state.draftConfig);
       state.draftConfig = cloneConfig(state.config);
       showToast('设置已保存');

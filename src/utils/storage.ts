@@ -30,17 +30,11 @@ export function createDefaultConfig(): ExtensionConfig {
       maxTokens: 2048,
       timeoutMs: 90000,
     },
-    tts: {
-      provider: 'edge',
-      edgeVoice: 'en-US-AriaNeural',
-      edgeRate: '+0%',
-    },
     switches: {
       masterEnabled: false,
       debugDryRun: false,
       enableVideo: true,
       enableQuiz: true,
-      enableVoice: true,
       enableSelfHealing: true,
       allowSafePlaybackRate: false,
       preferredPlaybackRate: 1.0,
@@ -97,10 +91,6 @@ function mergeConfig(stored: Partial<ExtensionConfig> | undefined): ExtensionCon
     onboardingCompleted: stored.onboardingCompleted ?? defaults.onboardingCompleted,
     textLLM,
     visionLLM,
-    tts: {
-      ...defaults.tts,
-      ...(stored.tts ?? {}),
-    },
     switches: {
       ...defaults.switches,
       ...(stored.switches ?? {}),
@@ -125,7 +115,6 @@ export async function saveConfig(patch: Partial<ExtensionConfig>): Promise<Exten
     onboardingCompleted: patch.onboardingCompleted ?? current.onboardingCompleted,
     textLLM: patch.textLLM ? { ...current.textLLM, ...patch.textLLM } : current.textLLM,
     visionLLM: patch.visionLLM ? { ...current.visionLLM, ...patch.visionLLM } : current.visionLLM,
-    tts: patch.tts ? { ...current.tts, ...patch.tts } : current.tts,
     switches: patch.switches ? { ...current.switches, ...patch.switches } : current.switches,
     healing: patch.healing ? { ...current.healing, ...patch.healing } : current.healing,
   };

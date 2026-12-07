@@ -1,5 +1,4 @@
 import {
-  createVoiceSynthesizer,
   solveQuizDetailed,
   type QuizSolveResult,
 } from '@/content/aiSolver';
@@ -18,7 +17,6 @@ import type {
   SelectorKey,
   TaskType,
   VideoProgressInfo,
-  VoiceSynthesizerFn,
 } from '@/types/contracts';
 import { clearDistilledAnchors } from '@/utils/domDistiller';
 import { sleep } from '@/utils/humanize';
@@ -34,7 +32,6 @@ export interface EngineDependencies {
     questions: QuizQuestion[],
     platform: PlatformId,
   ) => Promise<QuizSolveResult>;
-  voiceSynthFactory?: (language: 'en' | 'zh') => VoiceSynthesizerFn;
   pushStatusFn?: (status: EngineRuntimeStatus) => Promise<void>;
   clearAnchorsFn?: () => void;
   /** 可覆盖步进间隔，便于单元测试加速 */
@@ -94,7 +91,6 @@ export class LearningEngine {
               routeUsed: 'text',
             })
           : solveQuizDetailed),
-      voiceSynthFactory: deps.voiceSynthFactory ?? createVoiceSynthesizer,
       pushStatusFn: deps.pushStatusFn ?? pushEngineStatus,
       clearAnchorsFn: deps.clearAnchorsFn ?? (() => clearDistilledAnchors()),
       stepDelayMs: deps.stepDelayMs ?? 1000,
@@ -303,6 +299,15 @@ export class LearningEngine {
         this.currentTaskType = taskType;
         this.touchHeartbeat();
 
+        if (this.totalNodes === 0) {
+          const lateNodes = await this.adapter.scanNodes().catch(() => []);
+          if (lateNodes.length > 0) {
+            this.totalNodes = lateNodes.length;
+            this.completedNodes = lateNodes.filter((n) => n.status === 'completed').length;
+            this.currentNode ??= lateNodes.find((n) => n.status === 'in_progress') ?? lateNodes[0];
+          }
+        }
+
         let pendingRecovery: PendingRecovery | null = null;
         let advanceToNext = false;
 
@@ -455,52 +460,6 @@ export class LearningEngine {
               if (!isAlive()) break;
               pendingRecovery = {
                 failedStep: 'QUIZ_SOLVING',
-                errorMessage: err instanceof Error ? err.message : String(err),
-              };
-            }
-          }
-        } else if (taskType === 'VOICE') {
-          if (!cfg.switches.enableVoice) {
-            this.logger.info('口语模块开关已关闭，跳过当前口语节点');
-            advanceToNext = true;
-          } else {
-            this.transitionTo('VOICE_SOLVING', '正在生成口语语音并注入虚拟麦克风');
-            try {
-              const synthesizer = this.deps.voiceSynthFactory('en');
-              let voiceRes: Awaited<ReturnType<ILearningAdapter['handleVoiceTask']>>;
-              this.apiCallInFlight = true;
-              try {
-                voiceRes = await this.adapter.handleVoiceTask(synthesizer, {
-                  dryRun: cfg.switches.debugDryRun,
-                });
-              } finally {
-                this.apiCallInFlight = false;
-              }
-              if (!isAlive()) break;
-              this.touchHeartbeat();
-
-              if (voiceRes.success) {
-                this.consecutiveHealingCount = 0;
-                this.nonHealingRetryCount = 0;
-                if (cfg.switches.debugDryRun) {
-                  this.pause();
-                  await this.emitStatus(voiceRes.message);
-                  continue;
-                }
-                advanceToNext = true;
-              } else if (voiceRes.needsSelfHealing) {
-                pendingRecovery = {
-                  failedStep: 'handleVoiceTask',
-                  errorMessage: voiceRes.message,
-                  expectedSelectorKey: voiceRes.failedSelectorKey,
-                };
-              } else {
-                advanceToNext = true;
-              }
-            } catch (err) {
-              if (!isAlive()) break;
-              pendingRecovery = {
-                failedStep: 'VOICE_SOLVING',
                 errorMessage: err instanceof Error ? err.message : String(err),
               };
             }

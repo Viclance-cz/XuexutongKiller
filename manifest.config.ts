@@ -4,7 +4,7 @@ const manifest = defineManifest({
   manifest_version: 3,
   name: 'Viclance的无敌学习助手',
   version: '0.1.0',
-  description: '学习通与U校园全自动托管扩展，支持虚拟麦克风与双模态视觉自愈',
+  description: '学习通与U校园全自动托管扩展，支持多模态答题与双模态视觉自愈',
   icons: {
     '16': 'icons/icon-16.png',
     '48': 'icons/icon-48.png',
@@ -33,7 +33,6 @@ const manifest = defineManifest({
     'https://generativelanguage.googleapis.com/*',
     'https://ark.cn-beijing.volces.com/*',
     'https://open.bigmodel.cn/*',
-    'https://speech.platform.bing.com/*',
   ],
   optional_host_permissions: ['https://*/*', 'http://localhost/*', 'http://127.0.0.1/*'],
   background: {
@@ -48,7 +47,7 @@ const manifest = defineManifest({
         'https://uai.unipus.cn/*',
         'https://*.unipus.cn/*',
       ],
-      js: ['src/inject/antiDetect.ts', 'src/inject/virtualMic.ts'],
+      js: ['src/inject/antiDetect.ts'],
       run_at: 'document_start',
       all_frames: true,
       world: 'MAIN',

@@ -7,6 +7,7 @@ import {
   normalizeText,
   queryWithHotPatch,
   waitForCondition,
+  type FrameDocEntry,
 } from '@/adapters/baseAdapter';
 import type {
   AdapterTaskResult,
@@ -18,32 +19,31 @@ import type {
   QuizQuestionType,
   TaskType,
   VideoHandleOptions,
-  VoiceSynthesizerFn,
 } from '@/types/contracts';
 import { gaussianDelay, humanClick, humanType, sleep } from '@/utils/humanize';
 import { createLogger } from '@/utils/logger';
-import {
-  clearVirtualMic,
-  pushAudioToVirtualMic,
-  waitForVirtualMicPlaybackEnd,
-} from '@/utils/virtualMicBridge';
 
 const logger = createLogger('UnipusAdapter', { platform: 'unipus' });
 
 function inferUnipusTaskTypeFromTitle(title: string): TaskType {
-  if (/Role-play|Group discussion|Speaking|Read aloud|Retell|口语|朗读|对话配音/i.test(title)) {
-    return 'VOICE';
-  }
-  if (/Unit test|Quiz|Check|Test|Exercise|测验|练习/i.test(title)) {
-    return 'QUIZ';
-  }
-  if (/Viewing|Watching|Video|Course preview|News reports|Conversation|Passage|视听|视频/i.test(title)) {
-    return 'VIDEO';
-  }
-  if (/Learning objectives|Wrapping up|Reading/i.test(title)) {
+  if (
+    /^(?:Discussion|Group discussion|Role-play|Speaking|Read aloud|Retell|Learning objectives|Wrapping up|Reading|Listening skills)\b|讨论|口语|朗读/i.test(
+      title,
+    )
+  ) {
     return 'READING';
   }
+  if (/Unit test|Quiz|Check|Test|Exercise|News report|Conversation|Passage|测验|练习/i.test(title)) {
+    return 'QUIZ';
+  }
+  if (/Viewing|Watching|Video|Course preview|视听|视频/i.test(title)) {
+    return 'VIDEO';
+  }
   return 'UNKNOWN';
+}
+
+export function isUnipusDiscussionText(text: string): boolean {
+  return /全部评论|暂无任何评论|我来评论/.test(text);
 }
 
 export function isUnipusStudyUrl(url: string): boolean {
@@ -93,11 +93,96 @@ const UNIPUS_QUIZ_CONTROL_SELECTOR = [
   '.question-abs-question textarea',
   '.question-item input',
   '.question-item textarea',
+  'textarea[placeholder*="请输入答案"]',
+  'input[placeholder*="请输入答案"]',
+  '[class*="option-item"]',
+  '[class*="choice-item"]',
+  '[class*="optionItem"]',
+  'label.option-item',
 ].join(', ');
+
+const UNIPUS_OPTION_SELECTOR = [
+  '.ant-radio-wrapper',
+  '.ant-checkbox-wrapper',
+  'label.option-item',
+  '[class*="option-item"]',
+  '[class*="choice-item"]',
+  '[class*="optionItem"]',
+].join(', ');
+
+function isCommentControl(el: Element): boolean {
+  const placeholder = el.getAttribute('placeholder') ?? '';
+  if (/评论|说点什么/.test(placeholder)) return true;
+  return Boolean(el.closest?.('[class*="comment"], [class*="discuss"]'));
+}
+
+function getVisibleQuizControls(docs: FrameDocEntry[]): Element[] {
+  const controls: Element[] = [];
+  for (const entry of docs) {
+    const raw = Array.from(entry.doc.querySelectorAll(UNIPUS_QUIZ_CONTROL_SELECTOR));
+    for (const el of raw) {
+      if (!isElementVisible(el) || isCommentControl(el)) continue;
+      controls.push(el);
+    }
+
+    // 兜底识别无常规类名的手写单选题选项行（以独立 A/B/C/D 开头）
+    if (controls.length === 0) {
+      const textareas = Array.from(entry.doc.querySelectorAll('textarea')).filter(
+        (ta) => isElementVisible(ta) && !isCommentControl(ta),
+      );
+      controls.push(...textareas);
+
+      const radioInputs = Array.from(
+        entry.doc.querySelectorAll('input[type="radio"], input[type="checkbox"]'),
+      ).filter((inp) => isElementVisible(inp) && !isCommentControl(inp));
+      controls.push(...radioInputs);
+    }
+  }
+  return controls;
+}
+
+function findFallbackOptionContainers(doc: Document): Element[] {
+  const candidates = Array.from(
+    doc.querySelectorAll('div, li, label, p'),
+  ).filter((el) => {
+    if (!isElementVisible(el) || el.closest?.('[class*="menu"], [class*="header"]')) return false;
+    const text = normalizeText(el.textContent);
+    if (!/^[A-F](?:[\s.、:：)]|$)/.test(text) || text.length > 260) return false;
+    // 确保不是包含多个选项的大容器
+    const childMatches = Array.from(el.children).filter((ch) =>
+      /^[A-F](?:[\s.、:：)]|$)/.test(normalizeText(ch.textContent)),
+    );
+    return childMatches.length <= 1;
+  });
+
+  // 过滤掉被更内层选项包含的外层包装
+  return candidates.filter(
+    (el) => !candidates.some((other) => other !== el && el.contains(other)),
+  );
+}
+
+function isMediaControlFilled(el: Element): boolean {
+  if (el instanceof HTMLInputElement && (el.type === 'radio' || el.type === 'checkbox')) {
+    return el.checked;
+  }
+  if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    return el.value.trim().length > 0;
+  }
+  const innerInput = el.querySelector('input') as HTMLInputElement | null;
+  if (innerInput?.checked) return true;
+  if (
+    /checked|selected|active/i.test(el.className) ||
+    el.getAttribute('aria-checked') === 'true'
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export class UnipusAdapter implements ILearningAdapter {
   readonly platform = 'unipus' as const;
   private lastKnownRoute = typeof window !== 'undefined' ? window.location.href : '';
+  private lastMenuIndex = -1;
   private routeChangeListeners: Array<() => void> = [];
 
   private readonly onRouteChange = (): void => {
@@ -130,6 +215,61 @@ export class UnipusAdapter implements ILearningAdapter {
 
   isAutoStartPage(url: string): boolean {
     return isUnipusStudyUrl(url);
+  }
+
+  dispose(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('popstate', this.onRouteChange);
+      window.removeEventListener('hashchange', this.onRouteChange);
+    }
+    this.routeChangeListeners = [];
+  }
+
+  async dismissPopups(): Promise<boolean> {
+    let dismissed = false;
+    const docs = getSameOriginDocuments(document, 3);
+    const confirmRegex =
+      /^(我知道了|知道了|确定|确认|继续|继续学习|进入学习|开始学习|OK|Confirm|Got it)$/i;
+
+    for (const entry of docs) {
+      const modals = Array.from(
+        entry.doc.querySelectorAll(
+          '[role="dialog"], .ant-modal-wrap, .ant-modal, .ant-modal-confirm, [class*="modal"], [class*="dialog"], [class*="popup"]',
+        ),
+      );
+      for (const modal of modals) {
+        if (!isElementVisible(modal)) continue;
+        const buttons = Array.from(
+          modal.querySelectorAll('button, a, div[role="button"], span[role="button"], .ant-modal-close'),
+        );
+        const primaryBtn = buttons.find((el) => {
+          if (!isElementVisible(el)) return false;
+          return confirmRegex.test(normalizeText(el.textContent));
+        });
+        const closeBtn =
+          primaryBtn ??
+          buttons.find((el) => isElementVisible(el) && el.classList.contains('ant-modal-close'));
+        if (closeBtn) {
+          await humanClick(closeBtn, { scrollIntoView: false, preDelayMeanMs: 80 });
+          await gaussianDelay(180, 40, 80, 300);
+          dismissed = true;
+        }
+      }
+    }
+
+    // 兜底：部分 U校园新版浮层不使用常规 dialog 类名，直接匹配可见的「我知道了 / 知道了」按钮
+    const directKnownHit = findVisibleElementByText(
+      docs,
+      'button, a, div[role="button"], span[role="button"]',
+      [/^(我知道了|知道了)$/],
+    );
+    if (directKnownHit) {
+      await humanClick(directKnownHit.element, { scrollIntoView: false, preDelayMeanMs: 80 });
+      await gaussianDelay(180, 40, 80, 300);
+      dismissed = true;
+    }
+
+    return dismissed;
   }
 
   private async waitForUnipusContentReady(
@@ -171,7 +311,7 @@ export class UnipusAdapter implements ILearningAdapter {
         const docs = getSameOriginDocuments(document, 4);
         for (const entry of docs) {
           const el = entry.doc.querySelector(
-            '.question-video-player video, video, .question-wrap, .question-abs-question, .pc-header-tasks-container .pc-task, .pc-menu-node-name',
+            '.question-video-player video, video, .question-wrap, .question-abs-question, .pc-header-tasks-container .pc-task, .pc-menu-node-name, textarea, audio',
           );
           if (el && isElementVisible(el)) {
             return true;
@@ -186,36 +326,186 @@ export class UnipusAdapter implements ILearningAdapter {
     return ready === true;
   }
 
-  dispose(): void {
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('popstate', this.onRouteChange);
-      window.removeEventListener('hashchange', this.onRouteChange);
-    }
-    this.routeChangeListeners = [];
-  }
-
-  async dismissPopups(): Promise<boolean> {
-    let dismissed = false;
-    const docs = getSameOriginDocuments(document, 3);
+  private hasUnipusMedia(docs: FrameDocEntry[]): {
+    hasVideo: boolean;
+    hasUnfinishedVideo: boolean;
+    hasAudio: boolean;
+  } {
+    let hasVideo = false;
+    let hasUnfinishedVideo = false;
+    let hasAudio = false;
 
     for (const entry of docs) {
-      const modals = Array.from(entry.doc.querySelectorAll('.ant-modal-wrap, .ant-modal-confirm'));
-      for (const modal of modals) {
-        if (!isElementVisible(modal)) continue;
-        const btn = Array.from(modal.querySelectorAll('button, .ant-modal-close')).find((el) => {
-          if (!isElementVisible(el)) return false;
-          if (el.classList.contains('ant-modal-close')) return true;
-          return /^(知道了|确定|继续|OK|Confirm|Got it)$/i.test(normalizeText(el.textContent));
-        });
-        if (btn) {
-          await humanClick(btn, { scrollIntoView: false, preDelayMeanMs: 100 });
-          await gaussianDelay(200, 50, 100, 350);
-          dismissed = true;
+      const videos = Array.from(
+        entry.doc.querySelectorAll('.question-video-player video, video.vjs-tech, video[id$="_html5_api"], video'),
+      );
+      for (const v of videos) {
+        if (!isElementVisible(v)) continue;
+        hasVideo = true;
+        const vid = v as HTMLVideoElement;
+        const ended =
+          vid.ended ||
+          (Number.isFinite(vid.duration) && vid.duration > 0 && vid.currentTime >= vid.duration - 1);
+        if (!ended) {
+          hasUnfinishedVideo = true;
+        }
+      }
+
+      const audioEl = entry.doc.querySelector(
+        'audio, [class*="audio-player"], [class*="audioPlayer"], .audio-wrap',
+      );
+      if (audioEl) {
+        hasAudio = true;
+      } else {
+        const bodyText = entry.doc.body?.textContent ?? '';
+        if (/\b\d{2}:\d{2}\s*(?:\/|\s)\s*\d{2}:\d{2}\b/.test(bodyText) && !hasVideo) {
+          hasAudio = true;
         }
       }
     }
 
-    return dismissed;
+    return { hasVideo, hasUnfinishedVideo, hasAudio };
+  }
+
+  private isDiscussionOrSkipPage(docs: FrameDocEntry[], activeTitle: string): boolean {
+    if (
+      /^(?:Discussion|Group discussion|Role-play|Speaking|Read aloud|Retell)\b|讨论|口语|朗读/i.test(
+        activeTitle,
+      )
+    ) {
+      return true;
+    }
+
+    const media = this.hasUnipusMedia(docs);
+    const quizControls = getVisibleQuizControls(docs);
+    const hasMcq = quizControls.some(
+      (el) => !(el instanceof HTMLTextAreaElement || el.tagName === 'TEXTAREA'),
+    );
+    if (media.hasVideo || media.hasAudio || hasMcq) {
+      return false;
+    }
+
+    for (const entry of docs) {
+      const commentBox = entry.doc.querySelector(
+        'textarea[placeholder*="我来评论"], textarea[placeholder*="评论"]',
+      );
+      if (commentBox && isElementVisible(commentBox)) {
+        return true;
+      }
+      const bodyText = entry.doc.body?.textContent ?? '';
+      if (isUnipusDiscussionText(bodyText)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private getActiveHeaderAndBreadcrumbTitle(): string {
+    const activeHeader = normalizeText(
+      document.querySelector(
+        '.pc-task.pc-header-task-activity, .pc-header-tasks-container [class*="active"]',
+      )?.textContent,
+    );
+    if (activeHeader) return activeHeader;
+
+    const subActive = normalizeText(
+      document.querySelector(
+        '.pc-sub-task[class*="active"], .ant-tabs-tab-active, [role="tab"][aria-selected="true"]',
+      )?.textContent,
+    );
+    return subActive;
+  }
+
+  private findVisibleSubTabs(): Element[] {
+    const directCandidates = Array.from(
+      document.querySelectorAll(
+        '.pc-sub-task, .ant-tabs-tab, [role="tab"], [class*="sub-tab"], [class*="tabs-item"]',
+      ),
+    ).filter(
+      (el) =>
+        isElementVisible(el) &&
+        !el.closest?.('.pc-header-tasks-container, [class*="menu"], [class*="sidebar"]') &&
+        normalizeText(el.textContent).length > 0,
+    );
+    if (directCandidates.length >= 2) {
+      return directCandidates;
+    }
+
+    // 兜底：识别内容区顶部的横向胶囊 Tab 栏（如 Discussion 1 | Discussion 2、Exercise 1..4、News report | Conversation | Passage）
+    const allContainers = Array.from(document.querySelectorAll('div, ul, nav'));
+    for (const box of allContainers) {
+      if (
+        !isElementVisible(box) ||
+        box.closest?.('.pc-header-tasks-container, [class*="menu"], [class*="sidebar"]')
+      ) {
+        continue;
+      }
+      const children = Array.from(box.children).filter(
+        (ch) => isElementVisible(ch) && normalizeText(ch.textContent).length > 0,
+      );
+      if (children.length < 2 || children.length > 15) continue;
+
+      const looksLikeSubTabs = children.every((ch) => {
+        const txt = normalizeText(ch.textContent);
+        const rect = ch.getBoundingClientRect?.();
+        const reasonableSize = !rect || (rect.height > 18 && rect.height < 64 && rect.width < 260);
+        return (
+          reasonableSize &&
+          txt.length <= 40 &&
+          !/^(提交|确定|取消|我知道了|发布|下一节)$/.test(txt)
+        );
+      });
+      if (!looksLikeSubTabs) continue;
+
+      const hasActiveChild = children.some((ch) => {
+        const cls = typeof ch.className === 'string' ? ch.className : '';
+        return (
+          /active|selected|current|activity|checked/i.test(cls) ||
+          ch.getAttribute('aria-selected') === 'true' ||
+          /^(?:Exercise|Discussion|Part|News report|Conversation|Passage|Listening)\b/i.test(
+            normalizeText(ch.textContent),
+          )
+        );
+      });
+      if (hasActiveChild) {
+        return children;
+      }
+    }
+
+    return [];
+  }
+
+  private isTabElementActive(el: Element): boolean {
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (
+      /activity|active|selected|current|checked/i.test(cls) ||
+      el.getAttribute('aria-selected') === 'true' ||
+      el.getAttribute('aria-current') === 'page'
+    ) {
+      return true;
+    }
+    try {
+      const win = el.ownerDocument?.defaultView ?? window;
+      const style = win.getComputedStyle?.(el);
+      if (style) {
+        const border = style.borderColor ?? '';
+        const color = style.color ?? '';
+        const bg = style.backgroundColor ?? '';
+        // U校园激活胶囊通常是蓝色文字+蓝色边框或高亮蓝底白字
+        if (
+          /rgb\(\s*0,\s*1|rgb\(\s*2[0-9],\s*1|rgb\(\s*50,\s*100,\s*250/i.test(color) ||
+          /rgb\(\s*50,\s*100,\s*250|rgb\(\s*24,\s*144,\s*255/i.test(border) ||
+          (/rgb\(\s*50,\s*100,\s*250|rgb\(\s*24,\s*144,\s*255/i.test(bg) &&
+            /rgb\(\s*255,\s*255,\s*255/i.test(color))
+        ) {
+          return true;
+        }
+      }
+    } catch {
+      // Ignore computedStyle errors
+    }
+    return false;
   }
 
   async scanNodes(): Promise<CourseNode[]> {
@@ -246,20 +536,16 @@ export class UnipusAdapter implements ILearningAdapter {
       { visibleOnly: false },
     );
     const menuDoc = menuHit?.doc ?? document;
-    const menuNodes = Array.from(
-      menuDoc.querySelectorAll('span.pc-menu-node-name'),
-    );
+    const menuNodes = Array.from(menuDoc.querySelectorAll('span.pc-menu-node-name, .pc-menu-node-name'));
 
-    const activeHeaderTitle = normalizeText(
-      document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
-    );
+    const activeHeaderTitle = this.getActiveHeaderAndBreadcrumbTitle();
 
     menuNodes.forEach((nodeEl, idx) => {
       const title = normalizeText(nodeEl.textContent);
       if (!title) return;
       const parentLi = nodeEl.closest('li, .pc-menu-node, [class*="active"]');
       const isActive =
-        Boolean(parentLi && /active|selected/i.test(parentLi.className)) ||
+        Boolean(parentLi && /active|selected|current/i.test(parentLi.className)) ||
         (activeHeaderTitle.length > 0 && title === activeHeaderTitle);
 
       nodes.push({
@@ -278,17 +564,41 @@ export class UnipusAdapter implements ILearningAdapter {
   async enterNextNode(_currentNode?: CourseNode): Promise<CourseNode | null> {
     await this.dismissPopups();
     const prevHash = typeof window !== 'undefined' ? window.location.hash : '';
-    const prevTitle = normalizeText(
-      document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
-    );
+    const prevTitle = this.getActiveHeaderAndBreadcrumbTitle();
 
-    // 1. 优先在顶部任务条 (.pc-header-tasks-container .pc-task) 切换到下一项
+    // 1. 最优先：二级胶囊子标签（如 Discussion 1 -> Discussion 2 -> Listening skills / Exercise 1..4 / News report -> Conversation -> Passage）
+    const subTabs = this.findVisibleSubTabs();
+    if (subTabs.length >= 2) {
+      const activeSubIdx = subTabs.findIndex((el) => this.isTabElementActive(el));
+      if (activeSubIdx >= 0 && activeSubIdx + 1 < subTabs.length) {
+        const nextSub = subTabs[activeSubIdx + 1]!;
+        const subTitle = normalizeText(nextSub.textContent);
+        logger.info('切换 U校园二级子任务 Tab', { title: subTitle });
+        await humanClick(nextSub);
+        await sleep(600);
+        await this.dismissPopups();
+        await this.waitForUnipusContentReady({
+          timeoutMs: 12000,
+          previousHash: prevHash,
+          previousTitle: subTitle !== prevTitle ? prevTitle : undefined,
+        });
+        await this.dismissPopups();
+        return {
+          id: `unipus_sub_${activeSubIdx + 1}_${Date.now()}`,
+          title: subTitle || _currentNode?.title || 'Subtask',
+          platform: 'unipus',
+          taskType: await this.detectTaskType(),
+          status: 'in_progress',
+          nodeIndex: activeSubIdx + 1,
+        };
+      }
+    }
+
+    // 2. 顶部主任务栏 (.pc-header-tasks-container .pc-task，如 Before you listen -> While you listen -> After you listen)
     const headerTasks = Array.from(
       document.querySelectorAll('.pc-header-tasks-container .pc-task'),
     );
-    const activeHeaderIdx = headerTasks.findIndex((el) =>
-      el.classList.contains('pc-header-task-activity'),
-    );
+    const activeHeaderIdx = headerTasks.findIndex((el) => this.isTabElementActive(el));
     if (activeHeaderIdx >= 0 && activeHeaderIdx + 1 < headerTasks.length) {
       const nextTaskEl = headerTasks[activeHeaderIdx + 1]!;
       if (!isElementVisible(nextTaskEl)) {
@@ -299,13 +609,16 @@ export class UnipusAdapter implements ILearningAdapter {
         }
       }
       const title = normalizeText(nextTaskEl.textContent);
-      logger.info('切换 U校园顶部任务 Tab', { title });
+      logger.info('切换 U校园顶部主任务 Tab', { title });
       await humanClick(nextTaskEl);
+      await sleep(700);
+      await this.dismissPopups();
       await this.waitForUnipusContentReady({
         timeoutMs: 12000,
         previousHash: prevHash,
         previousTitle: prevTitle,
       });
+      await this.dismissPopups();
       return {
         id: `unipus_header_${activeHeaderIdx + 1}`,
         title,
@@ -316,43 +629,88 @@ export class UnipusAdapter implements ILearningAdapter {
       };
     }
 
-    // 2. 在左侧课程菜单 (span.pc-menu-node-name) 查找下一个节点
-    let menuNodes = Array.from(document.querySelectorAll('span.pc-menu-node-name'));
+    // 3. 左侧课程菜单树 (span.pc-menu-node-name)
+    let menuNodes = Array.from(document.querySelectorAll('span.pc-menu-node-name, .pc-menu-node-name'));
     if (menuNodes.length > 0 && !isElementVisible(menuNodes[0]!)) {
-      const sliderTrigger = document.querySelector('span.pc-slider-triggerButton');
+      const sliderTrigger = document.querySelector(
+        'span.pc-slider-triggerButton, [class*="slider-trigger"], [class*="menu-trigger"]',
+      );
       if (sliderTrigger && isElementVisible(sliderTrigger)) {
         await humanClick(sliderTrigger, { scrollIntoView: false, preDelayMeanMs: 90 });
-        await sleep(500);
-        menuNodes = Array.from(document.querySelectorAll('span.pc-menu-node-name'));
+        await sleep(600);
+        menuNodes = Array.from(document.querySelectorAll('span.pc-menu-node-name, .pc-menu-node-name'));
       }
     }
 
-    const activeMenuIdx = menuNodes.findIndex((el) => {
-      const parent = el.closest('li, div');
-      if (parent && /active|selected/i.test(parent.className)) return true;
-      return prevTitle.length > 0 && normalizeText(el.textContent) === prevTitle;
+    const breadcrumbSegments = Array.from(
+      document.querySelectorAll('[class*="breadcrumb"] span, [class*="breadcrumb"] a'),
+    )
+      .map((el) => normalizeText(el.textContent))
+      .filter(Boolean);
+    const lastBreadcrumb = breadcrumbSegments[breadcrumbSegments.length - 1] ?? '';
+
+    let activeMenuIdx = menuNodes.findIndex((el) => {
+      let cur: Element | null = el;
+      for (let hop = 0; hop < 4 && cur; hop++) {
+        const cls = typeof cur.className === 'string' ? cur.className : '';
+        if (
+          /active|selected|current/i.test(cls) ||
+          cur.getAttribute('aria-selected') === 'true' ||
+          cur.getAttribute('aria-current') === 'page'
+        ) {
+          return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
     });
 
-    if (activeMenuIdx >= 0 && activeMenuIdx + 1 < menuNodes.length) {
-      const nextMenu = menuNodes[activeMenuIdx + 1]!;
-      const title = normalizeText(nextMenu.textContent);
-      logger.info('切换 U校园目录树下一节点', { title });
-      const clickEl = nextMenu.closest('.pc-menu-node, li') ?? nextMenu;
-      await humanClick(clickEl);
-      await sleep(1000);
+    if (activeMenuIdx < 0) {
+      const matchTitles = [prevTitle, lastBreadcrumb, _currentNode?.title ?? ''].filter(Boolean);
+      activeMenuIdx = menuNodes.findIndex((el) => {
+        const t = normalizeText(el.textContent);
+        return matchTitles.some((cand) => cand === t || (t.length >= 4 && cand.includes(t)));
+      });
+    }
 
-      // 若点击的是折叠父目录仅展开了子节点，则继续点击新展开的第一个子项
-      const curHash = typeof window !== 'undefined' ? window.location.hash : '';
-      const curTitle = normalizeText(
-        document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
-      );
-      if (curHash === prevHash && (!curTitle || curTitle === prevTitle)) {
-        const refreshedNodes = Array.from(document.querySelectorAll('span.pc-menu-node-name'));
-        const nextIdx = refreshedNodes.indexOf(nextMenu);
-        const childMenu = nextIdx >= 0 ? refreshedNodes[nextIdx + 1] : undefined;
-        if (childMenu && isElementVisible(childMenu)) {
-          await humanClick(childMenu.closest('.pc-menu-node, li') ?? childMenu);
+    if (activeMenuIdx < 0 && this.lastMenuIndex >= 0 && this.lastMenuIndex < menuNodes.length) {
+      activeMenuIdx = this.lastMenuIndex;
+    }
+
+    if (activeMenuIdx < 0 && menuNodes.length > 0) {
+      activeMenuIdx = 0;
+    }
+
+    if (activeMenuIdx >= 0 && activeMenuIdx + 1 < menuNodes.length) {
+      let targetIdx = activeMenuIdx + 1;
+      for (let hop = 0; hop < 3 && targetIdx < menuNodes.length; hop++) {
+        const candidateEl = menuNodes[targetIdx]!;
+        const title = normalizeText(candidateEl.textContent);
+        logger.info('切换 U校园目录树下一节点', { title, index: targetIdx });
+        const clickEl = candidateEl.closest('.pc-menu-node, li') ?? candidateEl;
+        await humanClick(clickEl);
+        await sleep(900);
+        await this.dismissPopups();
+
+        const curHash = typeof window !== 'undefined' ? window.location.hash : '';
+        const curTitle = this.getActiveHeaderAndBreadcrumbTitle();
+        const navigated =
+          (Boolean(prevHash) && curHash !== prevHash) ||
+          (Boolean(curTitle) && curTitle !== prevTitle);
+
+        if (navigated) {
+          this.lastMenuIndex = targetIdx;
+          break;
         }
+
+        // 若点击展开了折叠章节（列表长度增加或内容未跳转），继续向下一项点击进入具体小节
+        const refreshed = Array.from(
+          document.querySelectorAll('span.pc-menu-node-name, .pc-menu-node-name'),
+        );
+        const curPos = refreshed.indexOf(candidateEl);
+        menuNodes = refreshed;
+        targetIdx = curPos >= 0 ? curPos + 1 : targetIdx + 1;
+        this.lastMenuIndex = targetIdx - 1;
       }
 
       await this.waitForUnipusContentReady({
@@ -360,20 +718,22 @@ export class UnipusAdapter implements ILearningAdapter {
         previousHash: prevHash,
         previousTitle: prevTitle,
       });
+      await this.dismissPopups();
       const finalTitle =
-        normalizeText(document.querySelector('.pc-task.pc-header-task-activity')?.textContent) ||
-        title;
+        this.getActiveHeaderAndBreadcrumbTitle() ||
+        normalizeText(menuNodes[this.lastMenuIndex]?.textContent) ||
+        `Unipus Node`;
       return {
-        id: `unipus_menu_${activeMenuIdx + 1}`,
+        id: `unipus_menu_${Math.max(0, this.lastMenuIndex)}_${Date.now()}`,
         title: finalTitle,
         platform: 'unipus',
         taskType: await this.detectTaskType(),
         status: 'in_progress',
-        chapterIndex: activeMenuIdx + 1,
+        chapterIndex: Math.max(0, this.lastMenuIndex),
       };
     }
 
-    // 3. 兜底查找热修复或通用「下一节 / Next」按钮
+    // 4. 兜底查找热修复或通用「下一节 / Next」按钮
     const nextBtnHit =
       (await queryWithHotPatch('unipus.nextButton', [
         '.pc-next-btn',
@@ -387,11 +747,13 @@ export class UnipusAdapter implements ILearningAdapter {
       );
 
     if (!nextBtnHit) {
-      logger.info('未找到 U校园下一节点按钮，可能已完成全部课程');
+      logger.info('未找到 U校园下一节点按钮，当前可识别任务已全部完成');
       return null;
     }
 
     await humanClick(nextBtnHit.element);
+    await sleep(700);
+    await this.dismissPopups();
     await this.waitForUnipusContentReady({
       timeoutMs: 12000,
       previousHash: prevHash,
@@ -400,8 +762,7 @@ export class UnipusAdapter implements ILearningAdapter {
     await this.dismissPopups();
 
     const newTitle =
-      normalizeText(document.querySelector('.pc-task.pc-header-task-activity')?.textContent) ||
-      `Unipus Node (${Date.now()})`;
+      this.getActiveHeaderAndBreadcrumbTitle() || `Unipus Node (${Date.now()})`;
     return {
       id: `unipus_node_${Date.now()}`,
       title: newTitle,
@@ -412,67 +773,57 @@ export class UnipusAdapter implements ILearningAdapter {
   }
 
   async detectTaskType(): Promise<TaskType> {
+    await this.dismissPopups();
+
     if (typeof window !== 'undefined' && !isUnipusStudyUrl(window.location.href)) {
       return 'UNKNOWN';
     }
 
     const scanCoursewareDom = () => {
       const docs = getSameOriginDocuments(document, 4);
-      const hasVideo = docs.some((entry) => {
-        const v = entry.doc.querySelector(
-          '.question-video-player video, video.vjs-tech, video[id$="_html5_api"], video',
-        );
-        return Boolean(v && isElementVisible(v));
-      });
-      const hasQuiz = docs.some((entry) => {
-        const q = entry.doc.querySelector(UNIPUS_QUIZ_CONTROL_SELECTOR);
-        return Boolean(q && isElementVisible(q));
-      });
+      const media = this.hasUnipusMedia(docs);
+      const quizControls = getVisibleQuizControls(docs);
+      const hasQuiz = quizControls.length > 0;
       const hasWrap = docs.some((entry) => {
         const w = entry.doc.querySelector('.question-wrap, .question-abs-question');
         return Boolean(w && isElementVisible(w));
       });
-      return { docs, hasVideo, hasQuiz, hasWrap };
+      return { docs, media, hasQuiz, hasWrap };
     };
 
-    let { docs, hasVideo, hasQuiz, hasWrap } = scanCoursewareDom();
-    if (!hasVideo && !hasQuiz && !hasWrap) {
+    let { docs, media, hasQuiz, hasWrap } = scanCoursewareDom();
+    if (!media.hasVideo && !media.hasAudio && !hasQuiz && !hasWrap) {
       await this.waitForUnipusContentReady({ timeoutMs: 12000 });
-      ({ docs, hasVideo, hasQuiz, hasWrap } = scanCoursewareDom());
+      await this.dismissPopups();
+      ({ docs, media, hasQuiz, hasWrap } = scanCoursewareDom());
     }
 
-    // 1. 视频播放器（匹配真实样本 .question-video-player / video#vjs_video_3_html5_api / video.vjs-tech）
-    if (hasVideo) {
+    const activeTitle = this.getActiveHeaderAndBreadcrumbTitle();
+
+    // 1. 评论/讨论/纯口语跟读页直接识别为 READING 以便跳过
+    if (this.isDiscussionOrSkipPage(docs, activeTitle)) {
+      return 'READING';
+    }
+
+    // 2. 存在未播放完成的视频 -> 先以最高倍速播完视频
+    if (media.hasUnfinishedVideo) {
       return 'VIDEO';
     }
 
-    // 2. 口语录音控件
-    const voiceHit =
-      (await queryWithHotPatch('unipus.voiceRecordButton', [
-        '.record-btn',
-        'button[aria-label*="录音"]',
-        'button[aria-label*="Record"]',
-        '.anticon-audio',
-      ])) ??
-      findVisibleElementByText(docs, 'button, a, [role="button"]', [
-        /开始录音|点击录音|录音|Record|Speak/i,
-      ]);
-    if (voiceHit) {
-      return 'VOICE';
-    }
-
-    // 3. 客观题/填空题/简答题输入控件（严格限定在题目容器内，避免匹配登录/搜索表单）
+    // 3. 存在题目标题/选项/输入框（包含音频+选择题、视频已播完+开放题）-> 走 QUIZ
     if (hasQuiz) {
       return 'QUIZ';
     }
 
-    // 4. 根据当前激活标题兜底识别（如 Learning objectives / Wrapping up）
-    const activeTitle = normalizeText(
-      document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
-    );
+    // 4. 若页面只有已完成的视频且无题目，视为已完成/阅读节点跳过
+    if (media.hasVideo) {
+      return 'VIDEO';
+    }
+
+    // 5. 根据标题或通用阅读包装兜底
     if (activeTitle) {
       const inferred = inferUnipusTaskTypeFromTitle(activeTitle);
-      if (inferred !== 'UNKNOWN') return inferred;
+      if (inferred !== 'UNKNOWN' && inferred !== 'QUIZ') return inferred;
     }
 
     if (hasWrap) {
@@ -480,6 +831,97 @@ export class UnipusAdapter implements ILearningAdapter {
     }
 
     return 'UNKNOWN';
+  }
+
+  async isCurrentTaskCompleted(): Promise<boolean> {
+    await this.dismissPopups();
+    const docs = getSameOriginDocuments(document, 4);
+    const media = this.hasUnipusMedia(docs);
+    if (media.hasUnfinishedVideo) return false;
+
+    const controls = getVisibleQuizControls(docs);
+    if (controls.length > 0) {
+      const hasSubmit = this.findQuizSubmitButton(docs) !== null;
+      const allFilled = controls.every(isMediaControlFilled);
+      if (hasSubmit || !allFilled) return false;
+    }
+
+    if (media.hasVideo && controls.length === 0) {
+      return true;
+    }
+    return false;
+  }
+
+  async hasRemainingTasksOnCurrentPage(): Promise<boolean> {
+    const docs = getSameOriginDocuments(document, 4);
+    const media = this.hasUnipusMedia(docs);
+    if (media.hasUnfinishedVideo) return true;
+
+    const controls = getVisibleQuizControls(docs);
+    if (controls.length > 0) {
+      const anyUnfilled = controls.some((ctrl) => !isMediaControlFilled(ctrl));
+      if (anyUnfilled || this.findQuizSubmitButton(docs) !== null) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async maximizeUnipusPlaybackRate(
+    video: HTMLVideoElement,
+    videoDoc: Document,
+  ): Promise<number> {
+    let appliedRate = 2;
+
+    try {
+      const speedTrigger =
+        videoDoc.querySelector(
+          'button.vjs-playback-rate, [class*="playback-rate"], [class*="speed-btn"], [class*="rate-btn"]',
+        ) ??
+        findVisibleElementByText(
+          [{ doc: videoDoc, framePath: [] }],
+          'button, div, span',
+          [/^倍速$/, /^\d+(?:\.\d+)?x$/i],
+        )?.element;
+
+      if (speedTrigger && isElementVisible(speedTrigger)) {
+        await humanClick(speedTrigger, { scrollIntoView: false, preDelayMeanMs: 60 });
+        await sleep(220);
+
+        const rateItems = Array.from(
+          videoDoc.querySelectorAll('li, button, div, span'),
+        )
+          .map((el) => {
+            if (!isElementVisible(el)) return null;
+            const txt = normalizeText(el.textContent);
+            const m = /^(\d+(?:\.\d+)?)\s*x$/i.exec(txt);
+            if (!m?.[1]) return null;
+            const rate = Number.parseFloat(m[1]);
+            if (Number.isNaN(rate) || rate <= 1 || rate > 4) return null;
+            return { el, rate };
+          })
+          .filter((item): item is { el: Element; rate: number } => item !== null)
+          .sort((a, b) => b.rate - a.rate);
+
+        if (rateItems[0]) {
+          await humanClick(rateItems[0].el, { scrollIntoView: false, preDelayMeanMs: 60 });
+          appliedRate = Math.max(appliedRate, rateItems[0].rate);
+        }
+      }
+
+      if (video.playbackRate < appliedRate) {
+        video.playbackRate = appliedRate;
+      }
+      logger.info('U校园视频已自动切换至最高倍速', { rate: video.playbackRate || appliedRate });
+    } catch {
+      try {
+        video.playbackRate = 2;
+      } catch {
+        // Ignore playbackRate assignment restrictions
+      }
+    }
+
+    return Math.max(appliedRate, video.playbackRate || 2);
   }
 
   async handleVideo(options: VideoHandleOptions): Promise<AdapterTaskResult> {
@@ -509,6 +951,8 @@ export class UnipusAdapter implements ILearningAdapter {
     const video = videoHit.element as HTMLVideoElement;
     const videoDoc = videoHit.doc;
 
+    const maxRate = await this.maximizeUnipusPlaybackRate(video, videoDoc);
+
     const playTrigger =
       videoDoc.querySelector('button.vjs-big-play-button') ??
       videoDoc.querySelector('button.vjs-play-control') ??
@@ -521,111 +965,182 @@ export class UnipusAdapter implements ILearningAdapter {
       playTrigger,
       muteTrigger,
       options,
-      isAlreadyCompleted: () => Boolean(video.ended),
+      forceMaxPlaybackRate: true,
+      isAlreadyCompleted: () =>
+        Boolean(
+          video.ended ||
+            (Number.isFinite(video.duration) &&
+              video.duration > 0 &&
+              video.currentTime >= video.duration - 0.8),
+        ),
       onTick: async () => {
         await this.dismissPopups();
+        if (video.playbackRate < maxRate) {
+          try {
+            video.playbackRate = maxRate;
+          } catch {
+            // Ignore player override restrictions
+          }
+        }
       },
       logger,
     });
   }
 
+  private getQuizBlocks(docs: FrameDocEntry[]): Element[] {
+    for (const entry of docs) {
+      const blocks = Array.from(
+        entry.doc.querySelectorAll('.question-abs-question, .question-item, .ant-form-item'),
+      ).filter(
+        (el) =>
+          !isCommentControl(el) &&
+          (el.querySelector(UNIPUS_OPTION_SELECTOR) !== null ||
+            el.querySelector('input, textarea') !== null),
+      );
+      if (blocks.length > 0) return blocks;
+
+      const wrapBlocks = Array.from(entry.doc.querySelectorAll('.question-wrap')).filter(
+        (el) =>
+          !isCommentControl(el) &&
+          (el.querySelector(UNIPUS_OPTION_SELECTOR) !== null ||
+            el.querySelector('input, textarea') !== null),
+      );
+      if (wrapBlocks.length > 0) return wrapBlocks;
+
+      // 兜底：如图 2 / 图 3 的开放题文本域或独立选项列表
+      const textareas = Array.from(entry.doc.querySelectorAll('textarea')).filter(
+        (ta) => isElementVisible(ta) && !isCommentControl(ta),
+      );
+      if (textareas.length > 0) {
+        return textareas.map((ta) => ta.parentElement ?? ta);
+      }
+
+      const fallbackOpts = findFallbackOptionContainers(entry.doc);
+      if (fallbackOpts.length > 0) {
+        return [entry.doc.body];
+      }
+    }
+    return [];
+  }
+
   async extractQuiz(): Promise<QuizQuestion[]> {
+    await this.dismissPopups();
+
     const docs =
       (await waitForCondition(
         () => {
           const curDocs = getSameOriginDocuments(document, 4);
-          const hasControls = curDocs.some((entry) => {
-            const ctrl = entry.doc.querySelector(UNIPUS_QUIZ_CONTROL_SELECTOR);
-            return Boolean(ctrl && isElementVisible(ctrl));
-          });
-          return hasControls ? curDocs : null;
+          return getVisibleQuizControls(curDocs).length > 0 ? curDocs : null;
         },
         10000,
         350,
       )) ?? [];
+
+    if (docs.length === 0) return [];
+
+    const media = this.hasUnipusMedia(docs);
+    const isMediaQuiz = media.hasVideo || media.hasAudio;
+    const blocks = this.getQuizBlocks(docs);
     const questions: QuizQuestion[] = [];
 
-    for (const entry of docs) {
-      const blocks = Array.from(
-        entry.doc.querySelectorAll('.question-abs-question, .question-item, .ant-form-item'),
+    blocks.forEach((block, idx) => {
+      let optionEls = Array.from(block.querySelectorAll(UNIPUS_OPTION_SELECTOR)).filter(
+        (el) => isElementVisible(el) && !isCommentControl(el),
       );
-      const targets =
-        blocks.length > 0
-          ? blocks
-          : Array.from(entry.doc.querySelectorAll('.question-wrap'));
+      if (optionEls.length === 0) {
+        optionEls = Array.from(
+          block.querySelectorAll('input[type="radio"], input[type="checkbox"]'),
+        ).filter((el) => isElementVisible(el) && !isCommentControl(el));
+      }
+      if (optionEls.length === 0 && block === block.ownerDocument?.body) {
+        optionEls = findFallbackOptionContainers(block.ownerDocument);
+      }
 
-      targets.forEach((block, idx) => {
-        const optionEls = Array.from(
-          block.querySelectorAll('.ant-radio-wrapper, .ant-checkbox-wrapper, label.option-item'),
-        );
-        const textInputs = Array.from(
-          block.querySelectorAll('input.ant-input, textarea.ant-input, .question-input-box input'),
-        );
+      const textInputs = Array.from(
+        block.querySelectorAll('input.ant-input, textarea.ant-input, .question-input-box input, input[type="text"], textarea'),
+      ).filter((el) => isElementVisible(el) && !isCommentControl(el));
 
-        if (optionEls.length === 0 && textInputs.length === 0) return;
+      if (optionEls.length === 0 && textInputs.length === 0) return;
 
-        const stemEl =
-          block.querySelector('.question-title, .question-stem, .stem, p, h3, h4') ?? block;
-        const stem = normalizeText(stemEl.textContent);
-        if (!stem) return;
+      const stemEl =
+        block.querySelector('.question-title, .question-stem, .stem, p, h3, h4') ?? block;
+      const stem = normalizeText(stemEl.textContent) || `Question ${idx + 1}`;
 
-        const options: QuizOption[] = [];
-        optionEls.forEach((optEl, optIdx) => {
-          const text = normalizeText(optEl.textContent);
-          if (!text) return;
-          const m = /^([A-Z])[\s.、:：]/.exec(text);
-          options.push({
-            label: m?.[1] ?? String.fromCharCode(65 + optIdx),
-            text,
-          });
-        });
-
-        let type: QuizQuestionType = 'single_choice';
-        if (block.querySelector('.ant-checkbox-wrapper, input[type="checkbox"]') !== null) {
-          type = 'multiple_choice';
-        } else if (options.length === 0 && textInputs.length > 0) {
-          type = block.querySelector('textarea') ? 'short_answer' : 'fill_blank';
-        } else if (options.length === 2 && /True|False|正确|错误/i.test(options.map((o) => o.text).join(' '))) {
-          type = 'true_false';
-        }
-
-        questions.push({
-          id: `unipus_q_${questions.length + 1}`,
-          index: idx + 1,
-          type,
-          stem,
-          options,
-          blankCount: textInputs.length > 0 ? textInputs.length : undefined,
-          hasEncryptedFontSuspect: detectEncryptedFont(block),
+      const options: QuizOption[] = [];
+      optionEls.forEach((optEl, optIdx) => {
+        const text = normalizeText(optEl.textContent);
+        const m = /^([A-F])(?:[\s.、:：)]|$)/.exec(text.toUpperCase());
+        const label = m?.[1] ?? String.fromCharCode(65 + optIdx);
+        options.push({
+          label,
+          text: text || label,
         });
       });
 
-      if (questions.length > 0) break;
-    }
+      let type: QuizQuestionType = 'single_choice';
+      if (
+        block.querySelector('.ant-checkbox-wrapper, input[type="checkbox"]') !== null ||
+        /多选|choose.*correct|select all/i.test(stem)
+      ) {
+        type = 'multiple_choice';
+      } else if (options.length === 0 && textInputs.length > 0) {
+        type = block.querySelector('textarea') ? 'short_answer' : 'fill_blank';
+      } else if (
+        options.length === 2 &&
+        /True|False|正确|错误/i.test(options.map((o) => o.text).join(' '))
+      ) {
+        type = 'true_false';
+      }
+
+      questions.push({
+        id: `unipus_q_${questions.length + 1}`,
+        index: idx + 1,
+        type,
+        stem,
+        options,
+        blankCount: textInputs.length > 0 ? textInputs.length : undefined,
+        hasEncryptedFontSuspect: detectEncryptedFont(block),
+        preferRandomFill: isMediaQuiz,
+      });
+    });
 
     return questions;
+  }
+
+  private findQuizSubmitButton(docs: FrameDocEntry[]) {
+    for (const entry of docs) {
+      const candidates = Array.from(
+        entry.doc.querySelectorAll('button.ant-btn-primary, .submit-btn, button, a'),
+      );
+      for (const el of candidates) {
+        if (!isElementVisible(el)) continue;
+        if (
+          el.closest?.(
+            '[role="dialog"], .ant-modal-wrap, .ant-modal, [class*="modal"], [class*="comment"]',
+          )
+        ) {
+          continue;
+        }
+        const txt = normalizeText(el.textContent);
+        if (/^(发布|我知道了|知道了|取消)$/.test(txt)) continue;
+        if (
+          /^(提交|Submit|保存|完成)$/i.test(txt) ||
+          el.matches('button.ant-btn-primary, .submit-btn')
+        ) {
+          return { element: el, doc: entry.doc, framePath: entry.framePath, fromHotPatch: false };
+        }
+      }
+    }
+    return null;
   }
 
   async fillQuiz(
     answers: QuizAnswer[],
     options: { dryRun: boolean },
   ): Promise<AdapterTaskResult> {
+    await this.dismissPopups();
     const docs = getSameOriginDocuments(document, 4);
-    let blocks: Element[] = [];
-    for (const entry of docs) {
-      const found = Array.from(
-        entry.doc.querySelectorAll('.question-abs-question, .question-item, .ant-form-item'),
-      ).filter(
-        (el) =>
-          el.querySelector(
-            '.ant-radio-wrapper, .ant-checkbox-wrapper, input.ant-input, textarea.ant-input, .question-input-box input',
-          ) !== null,
-      );
-      if (found.length > 0) {
-        blocks = found;
-        break;
-      }
-    }
+    const blocks = this.getQuizBlocks(docs);
 
     if (blocks.length === 0) {
       return {
@@ -644,17 +1159,35 @@ export class UnipusAdapter implements ILearningAdapter {
       if (!ans) continue;
 
       if (ans.selectedLabels && ans.selectedLabels.length > 0) {
-        const optionEls = Array.from(
-          block.querySelectorAll('.ant-radio-wrapper, .ant-checkbox-wrapper, label.option-item'),
+        let optionEls = Array.from(block.querySelectorAll(UNIPUS_OPTION_SELECTOR)).filter(
+          (el) => isElementVisible(el) && !isCommentControl(el),
         );
+        if (optionEls.length === 0) {
+          optionEls = Array.from(
+            block.querySelectorAll('input[type="radio"], input[type="checkbox"]'),
+          ).filter((el) => isElementVisible(el) && !isCommentControl(el));
+        }
+        if (optionEls.length === 0 && block === block.ownerDocument?.body) {
+          optionEls = findFallbackOptionContainers(block.ownerDocument);
+        }
+
         for (const label of ans.selectedLabels) {
           const upper = label.trim().toUpperCase();
           const targetOpt = optionEls.find((el, optIdx) => {
             const txt = normalizeText(el.textContent).toUpperCase();
-            return txt.startsWith(upper) || String.fromCharCode(65 + optIdx) === upper;
+            return (
+              new RegExp(`^${upper}(?:[\\s.、:：)]|$)`).test(txt) ||
+              String.fromCharCode(65 + optIdx) === upper
+            );
           });
           if (targetOpt) {
-            await humanClick(targetOpt);
+            if (!isMediaControlFilled(targetOpt)) {
+              await humanClick(targetOpt);
+              await sleep(100);
+              if (!isMediaControlFilled(targetOpt)) {
+                (targetOpt as HTMLElement).click?.();
+              }
+            }
             filledCount++;
           }
         }
@@ -662,13 +1195,17 @@ export class UnipusAdapter implements ILearningAdapter {
 
       if (ans.textAnswers && ans.textAnswers.length > 0) {
         const inputs = Array.from(
-          block.querySelectorAll('input.ant-input, textarea.ant-input, .question-input-box input'),
+          block.querySelectorAll(
+            'input.ant-input, textarea.ant-input, .question-input-box input, input[type="text"], textarea',
+          ),
+        ).filter(
+          (el) => isElementVisible(el) && !isCommentControl(el),
         ) as Array<HTMLInputElement | HTMLTextAreaElement>;
         for (let bIdx = 0; bIdx < ans.textAnswers.length; bIdx++) {
           const inputEl = inputs[bIdx];
           const val = ans.textAnswers[bIdx] ?? '';
-          if (inputEl) {
-            await humanType(inputEl, val);
+          if (inputEl && val) {
+            await humanType(inputEl, val, { charDelayMeanMs: 14, blurAfter: true });
             filledCount++;
           }
         }
@@ -694,116 +1231,26 @@ export class UnipusAdapter implements ILearningAdapter {
       (await queryWithHotPatch('unipus.quizSubmitButton', [
         'button.ant-btn-primary',
         '.submit-btn',
-      ])) ??
-      findVisibleElementByText(docs, 'button, a', [/^(提交|Submit)$/i]);
+      ])) ?? this.findQuizSubmitButton(docs);
 
-    if (!submitHit) {
-      return {
-        success: false,
-        needsSelfHealing: true,
-        failedSelectorKey: 'unipus.quizSubmitButton',
-        message: '答案已填写，但未找到 U校园提交按钮',
-      };
-    }
-
-    await humanClick(submitHit.element);
-    await sleep(900);
-    await this.dismissPopups();
-
-    return {
-      success: true,
-      message: `已完成 U校园测验作答并提交（填写 ${filledCount} 处）`,
-    };
-  }
-
-  async handleVoiceTask(
-    synthesizer: VoiceSynthesizerFn,
-    options: { dryRun: boolean },
-  ): Promise<AdapterTaskResult> {
-    await this.dismissPopups();
-    const docs = getSameOriginDocuments(document, 4);
-
-    // 1. 提取口语题目文本或参考朗读文本
-    const promptContainer =
-      document.querySelector('.question-abs-question, .question-wrap') ?? document.body;
-    const promptText =
-      normalizeText(
-        promptContainer.querySelector('.question-title, .stem, .reference-text, p')?.textContent,
-      ) ||
-      normalizeText(promptContainer.textContent).slice(0, 300) ||
-      'Hello, I would like to share my thoughts on this topic.';
-
-    const recordHit =
-      (await queryWithHotPatch('unipus.voiceRecordButton', [
-        '.record-btn',
-        'button[aria-label*="录音"]',
-        'button[aria-label*="Record"]',
-        '.anticon-audio',
-      ])) ??
-      findVisibleElementByText(docs, 'button, a, [role="button"]', [
-        /开始录音|点击录音|录音|Record|Start/i,
-      ]);
-
-    if (!recordHit) {
-      return {
-        success: false,
-        needsSelfHealing: true,
-        failedSelectorKey: 'unipus.voiceRecordButton',
-        message: '未找到 U校园口语录音按钮',
-      };
-    }
-
-    try {
-      logger.info('正在请求口语语音合成', { chars: promptText.length });
-      const audioBuffer = await synthesizer(promptText);
-
-      if (options.dryRun) {
-        return {
-          success: true,
-          message: `调试模式：已合成 ${audioBuffer.byteLength} 字节口语音频，未触发录音提交`,
-        };
-      }
-
-      // 2. 注入虚拟麦克风音频并触发页面录音
-      const { requestId, durationMs } = await pushAudioToVirtualMic(audioBuffer, 'audio/mpeg');
-      await humanClick(recordHit.element);
-
-      // 3. 等待虚拟麦克风音频播放完毕 + 自然尾音缓冲
-      const maxWaitMs = (durationMs ?? 15000) + 15000;
-      await waitForVirtualMicPlaybackEnd(requestId, maxWaitMs);
-      await sleep(600);
-
-      // 4. 点击停止录音按钮
-      const stopHit =
-        (await queryWithHotPatch('unipus.voiceStopButton', [
-          '.stop-record-btn',
-          'button[aria-label*="停止"]',
-          'button[aria-label*="Stop"]',
-        ])) ??
-        findVisibleElementByText(docs, 'button, a, [role="button"]', [
-          /停止录音|结束录音|完成录音|Stop/i,
-        ]);
-
-      if (stopHit) {
-        await humanClick(stopHit.element);
-        await sleep(800);
-      }
-
-      // 5. 若存在提交按钮则提交
-      const submitHit = findVisibleElementByText(docs, 'button.ant-btn-primary, button', [
-        /^(提交|Submit)$/i,
-      ]);
-      if (submitHit) {
-        await humanClick(submitHit.element);
-        await sleep(800);
-      }
-
+    if (
+      submitHit &&
+      !submitHit.element.closest?.('[role="dialog"], .ant-modal-wrap, [class*="comment"]') &&
+      !/^(发布|我知道了|知道了)$/.test(normalizeText(submitHit.element.textContent))
+    ) {
+      await humanClick(submitHit.element);
+      await sleep(900);
+      await this.dismissPopups();
       return {
         success: true,
-        message: 'U校园口语虚拟麦克风录音与提交流程完成',
+        message: `已完成 U校园作答并提交（填写 ${filledCount} 处）`,
       };
-    } finally {
-      await clearVirtualMic().catch(() => undefined);
     }
+
+    await sleep(500);
+    return {
+      success: true,
+      message: `已完成 U校园作答（填写 ${filledCount} 处，当前页无需显式提交）`,
+    };
   }
 }

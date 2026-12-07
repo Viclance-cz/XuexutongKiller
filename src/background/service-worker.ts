@@ -1,7 +1,5 @@
 import type { PlatformId, RuntimeMessage, RuntimeResponseMap } from '@/types/contracts';
 import { callLlmProxy, testChannelConnection } from '@/background/apiProxy';
-import { synthesizeSpeech } from '@/background/ttsService';
-import { arrayBufferToBase64 } from '@/utils/audioCodec';
 import { sleep } from '@/utils/humanize';
 import {
   appendLogToIdb,
@@ -149,27 +147,11 @@ async function handleRuntimeMessage(
       return await testChannelConnection(message.payload.channel, message.payload.testVision);
     }
 
-    case 'TTS_SYNTHESIZE': {
-      try {
-        const result = await synthesizeSpeech(message.payload);
-        return {
-          ok: true,
-          audioBase64: arrayBufferToBase64(result.buffer),
-          mimeType: result.mimeType,
-          durationMs: result.durationMs,
-        };
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        logger.error('TTS 语音合成失败', { error: errMsg });
-        return {
-          ok: false,
-          error: errMsg,
-        };
-      }
-    }
-
     case 'CAPTURE_VISIBLE_TAB': {
       try {
+        if (sender.tab && sender.tab.active === false) {
+          return { ok: false, error: '课程标签页未处于激活状态，已跳过截屏以避免误截其他网页' };
+        }
         const now = Date.now();
         if (now - lastCaptureAt < 1200) {
           return { ok: false, error: '截图频率受限，本次降级为纯 DOM 自愈' };
@@ -248,8 +230,21 @@ async function handleRuntimeMessage(
         }
 
         const stored = await getRuntimeStatus();
-        if (stored.state !== 'IDLE' && stored.state !== 'COMPLETED') {
-          return { ok: true, status: stored };
+        if (
+          stored.state !== 'IDLE' &&
+          stored.state !== 'COMPLETED' &&
+          Date.now() - stored.updatedAt < 60_000
+        ) {
+          if (typeof stored.tabId === 'number') {
+            try {
+              await chrome.tabs.get(stored.tabId);
+              return { ok: true, status: stored };
+            } catch {
+              // Tab no longer exists
+            }
+          } else {
+            return { ok: true, status: stored };
+          }
         }
         return {
           ok: true,

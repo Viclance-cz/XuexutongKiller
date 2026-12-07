@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { parseQuizAnswersJson } from '../src/content/aiSolver';
+import { generateRandomQuizAnswer, parseQuizAnswersJson } from '../src/content/aiSolver';
 import { LearningEngine } from '../src/content/engine';
 import { parseHealingAction } from '../src/content/selfHealing';
 import type {
@@ -108,6 +108,60 @@ describe('parseQuizAnswersJson', () => {
   });
 });
 
+describe('generateRandomQuizAnswer', () => {
+  test('generates type-valid random answers for single, multi, fill-blank, and summary tasks', () => {
+    const single = generateRandomQuizAnswer({
+      id: 's1',
+      index: 1,
+      type: 'single_choice',
+      stem: 'Pick one',
+      options: [
+        { label: 'A', text: 'A. One' },
+        { label: 'B', text: 'B. Two' },
+      ],
+    });
+    expect(single.selectedLabels).toHaveLength(1);
+    expect(['A', 'B']).toContain(single.selectedLabels![0]!);
+
+    const multi = generateRandomQuizAnswer({
+      id: 'm1',
+      index: 2,
+      type: 'multiple_choice',
+      stem: 'Pick many',
+      options: [
+        { label: 'A', text: 'A' },
+        { label: 'B', text: 'B' },
+        { label: 'C', text: 'C' },
+        { label: 'D', text: 'D' },
+      ],
+    });
+    expect(multi.selectedLabels!.length).toBeGreaterThanOrEqual(2);
+    expect(multi.selectedLabels!.length).toBeLessThanOrEqual(3);
+
+    const blank = generateRandomQuizAnswer({
+      id: 'b1',
+      index: 3,
+      type: 'fill_blank',
+      stem: 'Fill two',
+      options: [],
+      blankCount: 2,
+    });
+    expect(blank.textAnswers).toHaveLength(2);
+    expect(blank.textAnswers!.every((t) => t.trim().length > 0)).toBe(true);
+
+    const openEnded = generateRandomQuizAnswer({
+      id: 'o1',
+      index: 4,
+      type: 'short_answer',
+      stem: 'The general idea:',
+      options: [],
+      blankCount: 1,
+    });
+    expect(openEnded.textAnswers).toHaveLength(1);
+    expect(openEnded.textAnswers![0]!.length).toBeGreaterThan(20);
+  });
+});
+
 describe('LearningEngine FSM', () => {
   test('runs VIDEO -> NAVIGATING -> QUIZ -> COMPLETED happy path', async () => {
     const transitions: string[] = [];
@@ -142,7 +196,6 @@ describe('LearningEngine FSM', () => {
         fillDryRunObserved = opts.dryRun;
         return { success: true, message: '测验完成' };
       },
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {
@@ -191,7 +244,6 @@ describe('LearningEngine FSM', () => {
       },
       extractQuiz: async () => [],
       fillQuiz: async () => ({ success: true, message: 'ok' }),
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {
@@ -225,7 +277,6 @@ describe('LearningEngine FSM', () => {
       }),
       extractQuiz: async () => [],
       fillQuiz: async () => ({ success: true, message: 'ok' }),
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {
@@ -284,7 +335,6 @@ describe('LearningEngine FSM', () => {
       },
       extractQuiz: async () => [],
       fillQuiz: async () => ({ success: true, message: 'ok' }),
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {
@@ -331,7 +381,6 @@ describe('LearningEngine FSM', () => {
         observedDryRun = opts.dryRun;
         return { success: true, message: 'filled only' };
       },
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {
@@ -376,7 +425,6 @@ describe('LearningEngine FSM', () => {
         },
       ],
       fillQuiz: async () => ({ success: true, message: 'done' }),
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const cfg = makeTestConfig({ debugDryRun: false });
@@ -441,7 +489,6 @@ describe('LearningEngine FSM', () => {
         fillCalls++;
         return { success: true, message: 'submitted' };
       },
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {
@@ -483,7 +530,6 @@ describe('LearningEngine FSM', () => {
         return [];
       },
       fillQuiz: async () => ({ success: true, message: 'ok' }),
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {
@@ -532,7 +578,6 @@ describe('LearningEngine FSM', () => {
         stepIndex = 2;
         return { success: true, message: 'quiz done' };
       },
-      handleVoiceTask: async () => ({ success: true, message: 'ok' }),
     };
 
     const engine = new LearningEngine(mockAdapter, {

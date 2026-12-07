@@ -19,16 +19,10 @@ import type {
   QuizQuestionType,
   TaskType,
   VideoHandleOptions,
-  VoiceSynthesizerFn,
 } from '@/types/contracts';
 import { gaussianDelay, humanClick, humanType, sleep } from '@/utils/humanize';
 import { createLogger } from '@/utils/logger';
 import { removeSelectorOverride } from '@/utils/selectorStore';
-import {
-  clearVirtualMic,
-  pushAudioToVirtualMic,
-  waitForVirtualMicPlaybackEnd,
-} from '@/utils/virtualMicBridge';
 
 const logger = createLogger('ChaoxingAdapter', { platform: 'chaoxing' });
 
@@ -107,7 +101,6 @@ function getDeduplicatedQuestionContainers(doc: Document): Element[] {
 function inferTaskTypeFromLabel(label: string): TaskType {
   if (/视频|微课|录播/.test(label)) return 'VIDEO';
   if (/测验|作业|考试|习题|测试/.test(label)) return 'QUIZ';
-  if (/口语|录音|跟读|朗读/.test(label)) return 'VOICE';
   if (/阅读|文档|课件|PPT|PDF/i.test(label)) return 'READING';
   return 'UNKNOWN';
 }
@@ -1200,37 +1193,5 @@ export class ChaoxingAdapter implements ILearningAdapter {
     }
 
     return false;
-  }
-
-  async handleVoiceTask(
-    synthesizer: VoiceSynthesizerFn,
-    options: { dryRun: boolean },
-  ): Promise<AdapterTaskResult> {
-    const docs = getSameOriginDocuments(document, 5);
-    const recordHit = findVisibleElementByText(docs, 'button, a', [/开始录音|录音|Record/]);
-    if (!recordHit) {
-      return {
-        success: false,
-        needsSelfHealing: false,
-        message: '当前学习通页面未检测到口语录音控件',
-      };
-    }
-
-    try {
-      const promptText =
-        normalizeText(recordHit.doc.querySelector('.mark_name, .stem')?.textContent) ||
-        'Hello, I am completing the speaking practice.';
-      const buffer = await synthesizer(promptText);
-      const { requestId, durationMs } = await pushAudioToVirtualMic(buffer, 'audio/mpeg');
-      if (options.dryRun) {
-        return { success: true, message: '调试模式：已准备好虚拟麦克风音频，未点击录音' };
-      }
-      await humanClick(recordHit.element);
-      await waitForVirtualMicPlaybackEnd(requestId, (durationMs ?? 15000) + 15000);
-      await sleep(500);
-      return { success: true, message: '学习通口语录音任务执行完成' };
-    } finally {
-      await clearVirtualMic().catch(() => undefined);
-    }
   }
 }
