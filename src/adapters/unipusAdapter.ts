@@ -6,6 +6,7 @@ import {
   isElementVisible,
   normalizeText,
   queryWithHotPatch,
+  waitForCondition,
 } from '@/adapters/baseAdapter';
 import type {
   AdapterTaskResult,
@@ -45,6 +46,55 @@ function inferUnipusTaskTypeFromTitle(title: string): TaskType {
   return 'UNKNOWN';
 }
 
+export function isUnipusStudyUrl(url: string): boolean {
+  let hostname = '';
+  let pathname = url;
+  let hash = '';
+  try {
+    const parsed = new URL(url);
+    hostname = parsed.hostname.toLowerCase();
+    pathname = parsed.pathname.toLowerCase();
+    hash = parsed.hash.toLowerCase();
+  } catch {
+    const lower = url.toLowerCase();
+    pathname = lower;
+    hash = lower;
+  }
+
+  if (
+    hostname === 'sso.unipus.cn' ||
+    hostname === 'ucloud.unipus.cn' ||
+    /\/sso\/|\/cas-auth\/|\/login\b|\/portal\/|\/app\/cmgt\/|\/home\b/i.test(pathname)
+  ) {
+    return false;
+  }
+
+  if (hostname === 'ucontent.unipus.cn' || hostname.endsWith('.unipus.cn')) {
+    return (
+      /\/_pc_default\/|\/_explorationpc_default\/|\/pc\.html/i.test(pathname) ||
+      /#\/course|\/courseware\//i.test(hash)
+    );
+  }
+
+  return false;
+}
+
+const UNIPUS_QUIZ_CONTROL_SELECTOR = [
+  '.question-wrap .ant-radio-wrapper',
+  '.question-wrap .ant-checkbox-wrapper',
+  '.question-abs-question .ant-radio-wrapper',
+  '.question-abs-question .ant-checkbox-wrapper',
+  '.question-item .ant-radio-wrapper',
+  '.question-item .ant-checkbox-wrapper',
+  '.question-input-box input',
+  '.question-wrap input.ant-input',
+  '.question-wrap textarea.ant-input',
+  '.question-abs-question input',
+  '.question-abs-question textarea',
+  '.question-item input',
+  '.question-item textarea',
+].join(', ');
+
 export class UnipusAdapter implements ILearningAdapter {
   readonly platform = 'unipus' as const;
   private lastKnownRoute = typeof window !== 'undefined' ? window.location.href : '';
@@ -76,6 +126,64 @@ export class UnipusAdapter implements ILearningAdapter {
     } catch {
       return /unipus\.cn/i.test(url);
     }
+  }
+
+  isAutoStartPage(url: string): boolean {
+    return isUnipusStudyUrl(url);
+  }
+
+  private async waitForUnipusContentReady(
+    options: {
+      timeoutMs?: number;
+      previousHash?: string;
+      previousTitle?: string;
+    } = {},
+  ): Promise<boolean> {
+    const timeoutMs = options.timeoutMs ?? 12000;
+    const startAt = Date.now();
+
+    if (options.previousHash || options.previousTitle) {
+      await waitForCondition(
+        () => {
+          const curHash = typeof window !== 'undefined' ? window.location.hash : '';
+          const curTitle = normalizeText(
+            document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
+          );
+          const hashChanged = Boolean(options.previousHash) && curHash !== options.previousHash;
+          const titleChanged =
+            Boolean(options.previousTitle) &&
+            Boolean(curTitle) &&
+            curTitle !== options.previousTitle;
+          return hashChanged || titleChanged ? true : null;
+        },
+        Math.min(timeoutMs, 4000),
+        250,
+      );
+    }
+
+    const remainingMs = Math.max(1500, timeoutMs - (Date.now() - startAt));
+    const ready = await waitForCondition(
+      () => {
+        const blockingMask = document.querySelector('.ant-spin-spinning, .ant-skeleton');
+        if (blockingMask && isElementVisible(blockingMask)) {
+          return null;
+        }
+        const docs = getSameOriginDocuments(document, 4);
+        for (const entry of docs) {
+          const el = entry.doc.querySelector(
+            '.question-video-player video, video, .question-wrap, .question-abs-question, .pc-header-tasks-container .pc-task, .pc-menu-node-name',
+          );
+          if (el && isElementVisible(el)) {
+            return true;
+          }
+        }
+        return null;
+      },
+      remainingMs,
+      300,
+    );
+
+    return ready === true;
   }
 
   dispose(): void {
@@ -169,6 +277,10 @@ export class UnipusAdapter implements ILearningAdapter {
 
   async enterNextNode(_currentNode?: CourseNode): Promise<CourseNode | null> {
     await this.dismissPopups();
+    const prevHash = typeof window !== 'undefined' ? window.location.hash : '';
+    const prevTitle = normalizeText(
+      document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
+    );
 
     // 1. 优先在顶部任务条 (.pc-header-tasks-container .pc-task) 切换到下一项
     const headerTasks = Array.from(
@@ -189,7 +301,11 @@ export class UnipusAdapter implements ILearningAdapter {
       const title = normalizeText(nextTaskEl.textContent);
       logger.info('切换 U校园顶部任务 Tab', { title });
       await humanClick(nextTaskEl);
-      await sleep(1200);
+      await this.waitForUnipusContentReady({
+        timeoutMs: 12000,
+        previousHash: prevHash,
+        previousTitle: prevTitle,
+      });
       return {
         id: `unipus_header_${activeHeaderIdx + 1}`,
         title,
@@ -211,24 +327,45 @@ export class UnipusAdapter implements ILearningAdapter {
       }
     }
 
-    const activeHeaderTitle = normalizeText(
-      document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
-    );
     const activeMenuIdx = menuNodes.findIndex((el) => {
       const parent = el.closest('li, div');
       if (parent && /active|selected/i.test(parent.className)) return true;
-      return activeHeaderTitle.length > 0 && normalizeText(el.textContent) === activeHeaderTitle;
+      return prevTitle.length > 0 && normalizeText(el.textContent) === prevTitle;
     });
 
     if (activeMenuIdx >= 0 && activeMenuIdx + 1 < menuNodes.length) {
       const nextMenu = menuNodes[activeMenuIdx + 1]!;
       const title = normalizeText(nextMenu.textContent);
       logger.info('切换 U校园目录树下一节点', { title });
-      await humanClick(nextMenu);
-      await sleep(1400);
+      const clickEl = nextMenu.closest('.pc-menu-node, li') ?? nextMenu;
+      await humanClick(clickEl);
+      await sleep(1000);
+
+      // 若点击的是折叠父目录仅展开了子节点，则继续点击新展开的第一个子项
+      const curHash = typeof window !== 'undefined' ? window.location.hash : '';
+      const curTitle = normalizeText(
+        document.querySelector('.pc-task.pc-header-task-activity')?.textContent,
+      );
+      if (curHash === prevHash && (!curTitle || curTitle === prevTitle)) {
+        const refreshedNodes = Array.from(document.querySelectorAll('span.pc-menu-node-name'));
+        const nextIdx = refreshedNodes.indexOf(nextMenu);
+        const childMenu = nextIdx >= 0 ? refreshedNodes[nextIdx + 1] : undefined;
+        if (childMenu && isElementVisible(childMenu)) {
+          await humanClick(childMenu.closest('.pc-menu-node, li') ?? childMenu);
+        }
+      }
+
+      await this.waitForUnipusContentReady({
+        timeoutMs: 12000,
+        previousHash: prevHash,
+        previousTitle: prevTitle,
+      });
+      const finalTitle =
+        normalizeText(document.querySelector('.pc-task.pc-header-task-activity')?.textContent) ||
+        title;
       return {
         id: `unipus_menu_${activeMenuIdx + 1}`,
-        title,
+        title: finalTitle,
         platform: 'unipus',
         taskType: await this.detectTaskType(),
         status: 'in_progress',
@@ -255,7 +392,11 @@ export class UnipusAdapter implements ILearningAdapter {
     }
 
     await humanClick(nextBtnHit.element);
-    await sleep(1400);
+    await this.waitForUnipusContentReady({
+      timeoutMs: 12000,
+      previousHash: prevHash,
+      previousTitle: prevTitle,
+    });
     await this.dismissPopups();
 
     const newTitle =
@@ -271,16 +412,38 @@ export class UnipusAdapter implements ILearningAdapter {
   }
 
   async detectTaskType(): Promise<TaskType> {
-    const docs = getSameOriginDocuments(document, 4);
+    if (typeof window !== 'undefined' && !isUnipusStudyUrl(window.location.href)) {
+      return 'UNKNOWN';
+    }
+
+    const scanCoursewareDom = () => {
+      const docs = getSameOriginDocuments(document, 4);
+      const hasVideo = docs.some((entry) => {
+        const v = entry.doc.querySelector(
+          '.question-video-player video, video.vjs-tech, video[id$="_html5_api"], video',
+        );
+        return Boolean(v && isElementVisible(v));
+      });
+      const hasQuiz = docs.some((entry) => {
+        const q = entry.doc.querySelector(UNIPUS_QUIZ_CONTROL_SELECTOR);
+        return Boolean(q && isElementVisible(q));
+      });
+      const hasWrap = docs.some((entry) => {
+        const w = entry.doc.querySelector('.question-wrap, .question-abs-question');
+        return Boolean(w && isElementVisible(w));
+      });
+      return { docs, hasVideo, hasQuiz, hasWrap };
+    };
+
+    let { docs, hasVideo, hasQuiz, hasWrap } = scanCoursewareDom();
+    if (!hasVideo && !hasQuiz && !hasWrap) {
+      await this.waitForUnipusContentReady({ timeoutMs: 12000 });
+      ({ docs, hasVideo, hasQuiz, hasWrap } = scanCoursewareDom());
+    }
 
     // 1. 视频播放器（匹配真实样本 .question-video-player / video#vjs_video_3_html5_api / video.vjs-tech）
-    for (const entry of docs) {
-      const video = entry.doc.querySelector(
-        '.question-video-player video, video.vjs-tech, video[id$="_html5_api"], video',
-      );
-      if (video && isElementVisible(video)) {
-        return 'VIDEO';
-      }
+    if (hasVideo) {
+      return 'VIDEO';
     }
 
     // 2. 口语录音控件
@@ -298,14 +461,9 @@ export class UnipusAdapter implements ILearningAdapter {
       return 'VOICE';
     }
 
-    // 3. 客观题/填空题/简答题输入控件
-    for (const entry of docs) {
-      const quizInput = entry.doc.querySelector(
-        '.ant-radio-wrapper, .ant-checkbox-wrapper, .question-input-box input, input.ant-input, textarea.ant-input, input[type="radio"], input[type="checkbox"]',
-      );
-      if (quizInput && isElementVisible(quizInput)) {
-        return 'QUIZ';
-      }
+    // 3. 客观题/填空题/简答题输入控件（严格限定在题目容器内，避免匹配登录/搜索表单）
+    if (hasQuiz) {
+      return 'QUIZ';
     }
 
     // 4. 根据当前激活标题兜底识别（如 Learning objectives / Wrapping up）
@@ -317,7 +475,7 @@ export class UnipusAdapter implements ILearningAdapter {
       if (inferred !== 'UNKNOWN') return inferred;
     }
 
-    if (document.querySelector('.question-wrap, .question-abs-question')) {
+    if (hasWrap) {
       return 'READING';
     }
 
@@ -327,12 +485,17 @@ export class UnipusAdapter implements ILearningAdapter {
   async handleVideo(options: VideoHandleOptions): Promise<AdapterTaskResult> {
     await this.dismissPopups();
 
-    const videoHit = await queryWithHotPatch('unipus.videoPlayer', [
-      '.question-video-player video.vjs-tech',
-      'video[id$="_html5_api"]',
-      'video.vjs-tech',
-      'video',
-    ]);
+    const videoHit = await waitForCondition(
+      () =>
+        queryWithHotPatch('unipus.videoPlayer', [
+          '.question-video-player video.vjs-tech',
+          'video[id$="_html5_api"]',
+          'video.vjs-tech',
+          'video',
+        ]),
+      10000,
+      350,
+    );
 
     if (!videoHit) {
       return {
@@ -367,7 +530,19 @@ export class UnipusAdapter implements ILearningAdapter {
   }
 
   async extractQuiz(): Promise<QuizQuestion[]> {
-    const docs = getSameOriginDocuments(document, 4);
+    const docs =
+      (await waitForCondition(
+        () => {
+          const curDocs = getSameOriginDocuments(document, 4);
+          const hasControls = curDocs.some((entry) => {
+            const ctrl = entry.doc.querySelector(UNIPUS_QUIZ_CONTROL_SELECTOR);
+            return Boolean(ctrl && isElementVisible(ctrl));
+          });
+          return hasControls ? curDocs : null;
+        },
+        10000,
+        350,
+      )) ?? [];
     const questions: QuizQuestion[] = [];
 
     for (const entry of docs) {
@@ -498,6 +673,14 @@ export class UnipusAdapter implements ILearningAdapter {
           }
         }
       }
+    }
+
+    if (filledCount === 0) {
+      return {
+        success: false,
+        needsSelfHealing: false,
+        message: '未能匹配并填写任何 U校园题目答案（页面可能未就绪），准备重试',
+      };
     }
 
     if (options.dryRun) {

@@ -191,6 +191,20 @@ export class LearningEngine {
       return;
     }
 
+    if (
+      typeof window !== 'undefined' &&
+      this.adapter.isAutoStartPage &&
+      !this.adapter.isAutoStartPage(window.location.href)
+    ) {
+      const msg = '当前为登录或课程目录页，请先进入具体课程学习页后再开启托管';
+      this.logger.info(msg, {
+        platform: this.adapter.platform,
+        url: window.location.href,
+      });
+      this.transitionTo('IDLE', msg);
+      return;
+    }
+
     this.config = await this.deps.getConfigFn();
     const myEpoch = ++this.runEpoch;
     this.running = true;

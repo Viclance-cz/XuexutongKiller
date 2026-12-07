@@ -1147,7 +1147,14 @@ export class ChaoxingAdapter implements ILearningAdapter {
         });
         if (owningDone) return true;
 
-        if (!isElementVisible(submitHit.element) && isSubmitElementVisible(frames) === null) {
+        if (evaluateChaoxingBadgeElements(getScopedBadgeDocs()) === 'completed') {
+          return true;
+        }
+
+        if (
+          (!submitHit.element.isConnected || !isElementVisible(submitHit.element)) &&
+          isSubmitElementVisible(frames) === null
+        ) {
           return true;
         }
         return null;

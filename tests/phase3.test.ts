@@ -7,6 +7,7 @@ import {
   extractChaoxingOptionsFromContainer,
   isChaoxingStudyUrl,
 } from '../src/adapters/chaoxingAdapter';
+import { isUnipusStudyUrl } from '../src/adapters/unipusAdapter';
 import { STORAGE_KEYS } from '../src/types/contracts';
 
 function makeMockElement(opts: {
@@ -73,6 +74,27 @@ describe('Adapter routing', () => {
     expect(isChaoxingStudyUrl('https://i.chaoxing.com/base?t=123')).toBe(false);
     expect(
       isChaoxingStudyUrl('https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/stu?courseId=1'),
+    ).toBe(false);
+  });
+
+  test('restricts Unipus auto-start to actual ucontent courseware pages', () => {
+    expect(
+      isUnipusStudyUrl(
+        'https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=123#/course-v2:7508e4cf30020a7+nhce_v4_rw_1+20230116/courseware/abc',
+      ),
+    ).toBe(true);
+    expect(
+      isUnipusStudyUrl('https://ucontent.unipus.cn/_pc_default/pc.html#/course-v3:abc/courseware/def'),
+    ).toBe(true);
+    expect(
+      isUnipusStudyUrl('https://sso.unipus.cn/sso/login?service=https%3A%2F%2Fucontent.unipus.cn'),
+    ).toBe(false);
+    expect(isUnipusStudyUrl('https://ucloud.unipus.cn/portal/sso/login')).toBe(false);
+    expect(
+      isUnipusStudyUrl('https://uai.unipus.cn/app/cmgt/course-management?tutorialName=test'),
+    ).toBe(false);
+    expect(
+      isUnipusStudyUrl('https://uai.unipus.cn/app/cmgt/resource-detail/?courseResourceId=1'),
     ).toBe(false);
   });
 });
