@@ -1,0 +1,23 @@
+{
+  "name": "xcz-learning-assistant",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Xcz的无敌学习助手 — 学习通与U校园全自动托管与双模态自愈扩展",
+  "scripts": {
+    "gen:icons": "bun run scripts/gen-icons.ts",
+    "typecheck": "tsc --noEmit",
+    "dev": "vite",
+    "build": "vite build",
+    "pack": "bun run scripts/pack.ts"
+  },
+  "devDependencies": {
+    "@crxjs/vite-plugin": "^3.0.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^26.6.11",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.8.3",
+    "vite": "^7.3.1"
+  }
+}
