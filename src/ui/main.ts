@@ -784,7 +784,7 @@ function render(): void {
       <div class="flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
           <img src="/icons/icon-48.png" alt="" class="h-5 w-5 rounded" />
-          <h1 class="text-sm font-semibold tracking-tight text-slate-900 truncate">Xcz的无敌学习助手</h1>
+          <h1 class="text-sm font-semibold tracking-tight text-slate-900 truncate">Viclance的无敌学习助手</h1>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <span class="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700">

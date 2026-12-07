@@ -11,7 +11,7 @@ const releaseDir = path.join(rootDir, 'release');
 
 const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
 const version = pkg.version ?? '0.1.0';
-const zipName = `xcz-learning-assistant-v${version}.zip`;
+const zipName = `viclance-learning-assistant-v${version}.zip`;
 const zipPath = path.join(releaseDir, zipName);
 
 const buildRes = spawnSync(process.execPath, ['run', 'build'], {

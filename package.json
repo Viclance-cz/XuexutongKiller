@@ -1,9 +1,9 @@
 {
-  "name": "xcz-learning-assistant",
+  "name": "viclance-learning-assistant",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Xcz的无敌学习助手 — 学习通与U校园全自动托管与双模态自愈扩展",
+  "description": "Viclance的无敌学习助手 — 学习通与U校园全自动托管与双模态自愈扩展",
   "scripts": {
     "gen:icons": "bun run scripts/gen-icons.ts",
     "typecheck": "tsc --noEmit",

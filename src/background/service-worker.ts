@@ -323,21 +323,21 @@ async function handleRuntimeMessage(
         if (format === 'log') {
           return {
             ok: true,
-            filename: `xcz-assistant-${stamp}.log`,
+            filename: `viclance-assistant-${stamp}.log`,
             mimeType: 'text/plain;charset=utf-8',
             content: formatLogsAsText(entries),
           };
         }
         return {
           ok: true,
-          filename: `xcz-assistant-${stamp}.json`,
+          filename: `viclance-assistant-${stamp}.json`,
           mimeType: 'application/json;charset=utf-8',
           content: formatLogsAsJson(entries),
         };
       } catch (err) {
         return {
           ok: false,
-          filename: 'xcz-error.log',
+          filename: 'viclance-error.log',
           mimeType: 'text/plain;charset=utf-8',
           content: '',
           error: err instanceof Error ? err.message : String(err),

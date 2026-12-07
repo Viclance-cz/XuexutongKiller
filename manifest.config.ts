@@ -2,7 +2,7 @@ import { defineManifest } from '@crxjs/vite-plugin';
 
 const manifest = defineManifest({
   manifest_version: 3,
-  name: 'Xcz的无敌学习助手',
+  name: 'Viclance的无敌学习助手',
   version: '0.1.0',
   description: '学习通与U校园全自动托管扩展，支持虚拟麦克风与双模态视觉自愈',
   icons: {
@@ -11,7 +11,7 @@ const manifest = defineManifest({
     '128': 'icons/icon-128.png',
   },
   action: {
-    default_title: 'Xcz的无敌学习助手',
+    default_title: 'Viclance的无敌学习助手',
     default_popup: 'src/ui/popup.html',
     default_icon: {
       '16': 'icons/icon-16.png',

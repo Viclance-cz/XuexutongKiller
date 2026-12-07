@@ -1,4 +1,4 @@
-# Xcz的无敌学习助手 (Xcz Learning Assistant)
+# Viclance的无敌学习助手 (Viclance Learning Assistant)
 
 > 基于 Chrome/Edge Manifest V3 的课程学习辅助扩展，面向 **超星学习通 (`*.chaoxing.com`)** 与 **U校园 (`*.unipus.cn`)**，提供全自动 FSM 任务调度、视频学习、加密字体多模态测验答题、虚拟麦克风口语辅助及双模态自愈恢复能力。
 
@@ -25,7 +25,7 @@
 ## 快速安装与使用
 
 1. **直接下载发布包（推荐普通用户）**  
-   前往本仓库 **Releases** 下载 `xcz-learning-assistant-v0.1.0.zip` 并解压到本地常驻文件夹（确保目录内直接包含 `manifest.json`）。  
+   前往本仓库 **Releases** 下载 `viclance-learning-assistant-v0.1.0.zip` 并解压到本地常驻文件夹（确保目录内直接包含 `manifest.json`）。  
    打开 `edge://extensions/` 或 `chrome://extensions/` → 开启「开发人员模式」→「加载解压缩的扩展」选择解压目录即可。
 2. **详细图文/分步使用手册**  
    请参阅项目内的 [**操作手册 (`USER_GUIDE.md`)**](./USER_GUIDE.md)，包含模型预设配置、安全开关说明、升级步骤及日志排查方法。
@@ -49,7 +49,7 @@ bun run typecheck
 # 生产构建（输出到 dist/）
 bun run build
 
-# 构建并生成可分发扩展压缩包（输出到 release/xcz-learning-assistant-v0.1.0.zip）
+# 构建并生成可分发扩展压缩包（输出到 release/viclance-learning-assistant-v0.1.0.zip）
 bun run pack
 ```
 

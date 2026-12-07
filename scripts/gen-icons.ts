@@ -132,17 +132,15 @@ function renderIcon(size: number): Uint8Array {
       let g = Math.round(56 * (1 - t) + 182 * t);
       let b = Math.round(202 * (1 - t) + 212 * t);
 
-      // Stylized "X" stroke + top-right sparkle dot
-      const s1 = size * 0.3;
-      const s2 = size * 0.7;
+      // Stylized "V" stroke + top-right sparkle dot
       const strokeW = Math.max(1.1, size * 0.085);
-      const d1 = distToSegment(px, py, s1, s1, s2, s2);
-      const d2 = distToSegment(px, py, s2, s1, s1, s2);
-      const xDist = Math.min(d1, d2) - strokeW;
+      const d1 = distToSegment(px, py, size * 0.27, size * 0.28, size * 0.5, size * 0.74);
+      const d2 = distToSegment(px, py, size * 0.5, size * 0.74, size * 0.73, size * 0.28);
+      const vDist = Math.min(d1, d2) - strokeW;
 
-      const dotDist = Math.hypot(px - size * 0.74, py - size * 0.26) - Math.max(0.9, size * 0.075);
+      const dotDist = Math.hypot(px - size * 0.78, py - size * 0.24) - Math.max(0.9, size * 0.072);
       const fgCov = Math.max(
-        Math.max(0, Math.min(1, 0.5 - xDist)),
+        Math.max(0, Math.min(1, 0.5 - vDist)),
         Math.max(0, Math.min(1, 0.5 - dotDist)),
       );
 

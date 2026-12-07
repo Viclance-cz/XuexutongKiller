@@ -232,7 +232,7 @@ export function createLogger(moduleName: string, defaults?: LoggerDefaults): ILo
       details,
     };
 
-    const prefix = `[Xcz][${moduleName}][${level}]`;
+    const prefix = `[Viclance][${moduleName}][${level}]`;
     if (level === 'ERROR') {
       // 在 Service Worker / 扩展页中调用 console.error 会被 Chrome 误报为扩展崩溃红标，降级输出 console.warn；IndexedDB 仍完整保留 ERROR 级别
       if (canAccessExtensionIdb()) {

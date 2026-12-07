@@ -1,5 +1,5 @@
 /**
- * Xcz的无敌学习助手 — 全局类型契约 (Single Source of Truth)
+ * Viclance的无敌学习助手 — 全局类型契约 (Single Source of Truth)
  * 所有 Worker（Phase 1 ~ Phase 5）必须严格遵守本文件定义的接口、消息协议与数据结构。
  */
 
