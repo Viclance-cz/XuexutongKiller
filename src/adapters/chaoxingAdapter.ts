@@ -23,6 +23,7 @@ import type {
 import { gaussianDelay, humanClick, humanType, sleep } from '@/utils/humanize';
 import { createLogger } from '@/utils/logger';
 import { removeSelectorOverride } from '@/utils/selectorStore';
+import { decryptChaoxingFontForDoc, decryptElementTextWithMap } from '@/utils/cxFontDecryptor';
 
 const logger = createLogger('ChaoxingAdapter', { platform: 'chaoxing' });
 
@@ -45,6 +46,7 @@ export interface ExtractedChaoxingOption {
  */
 export function extractChaoxingOptionsFromContainer(
   container: Element,
+  readElementText: (el: Element) => string = (el) => el.textContent ?? '',
 ): ExtractedChaoxingOption[] {
   let optionNodes: Element[] = [];
   for (const selector of OPTION_SELECTOR_CASCADE) {
@@ -61,9 +63,11 @@ export function extractChaoxingOptionsFromContainer(
         optEl.querySelector('span.num_option, span.num_option_dx')?.textContent,
       ).toUpperCase();
       const dataAttr = (optEl.getAttribute('data') ?? '').trim().toUpperCase();
-      const fullText = normalizeText(optEl.textContent);
+      const fullText = normalizeText(readElementText(optEl));
       const answerPEl = optEl.matches('.answer_p') ? null : optEl.querySelector('.answer_p');
-      const rawOptionBody = normalizeText(answerPEl ? answerPEl.textContent : fullText);
+      const rawOptionBody = normalizeText(
+        answerPEl ? readElementText(answerPEl) : fullText,
+      );
 
       if (!rawOptionBody && !fullText) return null;
 
@@ -907,17 +911,46 @@ export class ChaoxingAdapter implements ILearningAdapter {
 
     for (const entry of docsWithQuiz) {
       const containers = getDeduplicatedQuestionContainers(entry.doc);
+      const anyEncrypted = containers.some((c) => detectEncryptedFont(c));
+      let fullyDecrypted = false;
+      let decryptedCharMap: Map<string, string> | null = null;
+
+      if (anyEncrypted) {
+        const decryptRes = await decryptChaoxingFontForDoc(entry.doc, containers);
+        fullyDecrypted =
+          decryptRes.ok && decryptRes.mappedCount > 0 && decryptRes.lowConfidenceCount === 0;
+        if (fullyDecrypted) {
+          decryptedCharMap = decryptRes.charMap;
+          logger.info('已本地解密学习通加密字体，切换为高速纯文本通道', {
+            mappedCount: decryptRes.mappedCount,
+            minMargin: decryptRes.minMargin,
+            elapsedMs: decryptRes.elapsedMs,
+          });
+        } else {
+          logger.info('学习通加密字体未能完全本地解密，自动回退视觉模型识图', {
+            mappedCount: decryptRes.mappedCount,
+            lowConfidenceCount: decryptRes.lowConfidenceCount,
+            minMargin: decryptRes.minMargin,
+            reason: decryptRes.reason,
+          });
+        }
+      }
+
+      const readText = (el: Element): string =>
+        fullyDecrypted && decryptedCharMap
+          ? decryptElementTextWithMap(el, decryptedCharMap)
+          : (el.textContent ?? '');
 
       containers.forEach((container, idx) => {
         const stemEl =
           container.querySelector('.mark_name, .Zy_TItle .clearfix, .Zy_TItle, .qtContent') ??
           container;
-        const stem = normalizeText(stemEl.textContent);
+        const stem = normalizeText(readText(stemEl));
         if (!stem) return;
 
-        const hasEncryptedFontSuspect = detectEncryptedFont(container);
+        const hasEncryptedFontSuspect = fullyDecrypted ? false : detectEncryptedFont(container);
 
-        const extractedOpts = extractChaoxingOptionsFromContainer(container);
+        const extractedOpts = extractChaoxingOptionsFromContainer(container, readText);
         const options: QuizOption[] = extractedOpts.map((o) => ({
           label: o.label,
           text: o.text,

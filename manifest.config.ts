@@ -64,6 +64,12 @@ const manifest = defineManifest({
       all_frames: true,
     },
   ],
+  web_accessible_resources: [
+    {
+      resources: ['assets/font_ref_cx.bin'],
+      matches: ['https://*.chaoxing.com/*', 'https://mooc1.chaoxing.com/*'],
+    },
+  ],
 });
 
 export default manifest;
