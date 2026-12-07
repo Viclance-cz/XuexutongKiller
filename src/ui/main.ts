@@ -1,4 +1,5 @@
 import {
+  MAX_CONCURRENT_TABS,
   PROVIDER_PRESETS,
   STORAGE_KEYS,
   type ChannelConfig,
@@ -10,6 +11,7 @@ import {
   type ProviderPresetId,
   type RuntimeMessage,
   type RuntimeResponseMap,
+  type TabStatusMap,
 } from '@/types/contracts';
 import {
   applyPresetToTextChannel,
@@ -20,6 +22,7 @@ import {
   formatDurationClock,
   getFsmStateMeta,
   getPlatformLabel,
+  shouldAutoRenderOnStatusUpdate,
   type TelemetryTone,
 } from '@/ui/stateHelpers';
 import { clearSelectorOverrides, getDynamicSelectors } from '@/utils/selectorStore';
@@ -42,6 +45,9 @@ interface UiState {
   config: ExtensionConfig;
   draftConfig: ExtensionConfig;
   runtimeStatus: EngineRuntimeStatus;
+  allTabStatuses: EngineRuntimeStatus[];
+  activeTabId?: number;
+  maxConcurrentTabs: number;
   logs: LogEntry[];
   hotPatchCount: number;
   activeTab: ActiveTab;
@@ -60,6 +66,9 @@ const state: UiState = {
   config: createDefaultConfig(),
   draftConfig: createDefaultConfig(),
   runtimeStatus: createDefaultRuntimeStatus(),
+  allTabStatuses: [],
+  activeTabId: undefined,
+  maxConcurrentTabs: MAX_CONCURRENT_TABS,
   logs: [],
   hotPatchCount: 0,
   activeTab: 'dashboard',
@@ -81,14 +90,41 @@ async function sendMessage<T extends RuntimeMessage['type']>(
   return await chrome.runtime.sendMessage(message);
 }
 
+function isEditingFormControl(): boolean {
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = el.tagName.toUpperCase();
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+function renderToastOnly(): void {
+  let root = document.getElementById('xcz-toast-root');
+  if (!root) {
+    root = document.createElement('div');
+    root.id = 'xcz-toast-root';
+    document.body.appendChild(root);
+  }
+  root.innerHTML = state.toast
+    ? `
+      <div class="pointer-events-none fixed bottom-3 left-3 right-3 z-50 flex justify-center">
+        <div class="rounded-lg border px-3 py-1.5 text-xs font-medium shadow-sm ${
+          state.toast.ok
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+            : 'border-rose-200 bg-rose-50 text-rose-800'
+        }">${escapeHtml(state.toast.text)}</div>
+      </div>
+    `
+    : '';
+}
+
 function showToast(text: string, ok = true): void {
   state.toast = { ok, text };
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     state.toast = null;
-    render();
+    renderToastOnly();
   }, 2600);
-  render();
+  renderToastOnly();
 }
 
 function toneBadgeClass(tone: TelemetryTone): string {
@@ -221,6 +257,8 @@ function renderPresetSection(cfg: ExtensionConfig, isOnboarding: boolean): strin
           <input
             id="cfg-text-baseurl"
             type="url"
+            autocomplete="off"
+            spellcheck="false"
             value="${escapeHtml(cfg.textLLM.baseUrl)}"
             placeholder="https://generativelanguage.googleapis.com/v1beta/openai/"
             class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
@@ -233,6 +271,8 @@ function renderPresetSection(cfg: ExtensionConfig, isOnboarding: boolean): strin
             <input
               id="cfg-text-model"
               type="text"
+              autocomplete="off"
+              spellcheck="false"
               value="${escapeHtml(cfg.textLLM.model)}"
               placeholder="gemini-3.5-flash-lite"
               class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
@@ -245,6 +285,8 @@ function renderPresetSection(cfg: ExtensionConfig, isOnboarding: boolean): strin
               <input
                 id="cfg-text-key"
                 type="${state.showTextKey ? 'text' : 'password'}"
+                autocomplete="off"
+                spellcheck="false"
                 value="${escapeHtml(cfg.textLLM.apiKey)}"
                 placeholder="sk-..."
                 class="w-full rounded-lg border border-slate-200 bg-white pl-2.5 pr-10 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
@@ -310,6 +352,8 @@ function renderPresetSection(cfg: ExtensionConfig, isOnboarding: boolean): strin
               <input
                 id="cfg-vision-baseurl"
                 type="url"
+                autocomplete="off"
+                spellcheck="false"
                 value="${escapeHtml(cfg.visionLLM.baseUrl)}"
                 class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
               />
@@ -320,6 +364,8 @@ function renderPresetSection(cfg: ExtensionConfig, isOnboarding: boolean): strin
                 <input
                   id="cfg-vision-model"
                   type="text"
+                  autocomplete="off"
+                  spellcheck="false"
                   value="${escapeHtml(cfg.visionLLM.model)}"
                   class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
                 />
@@ -330,6 +376,8 @@ function renderPresetSection(cfg: ExtensionConfig, isOnboarding: boolean): strin
                   <input
                     id="cfg-vision-key"
                     type="${state.showVisionKey ? 'text' : 'password'}"
+                    autocomplete="off"
+                    spellcheck="false"
                     value="${escapeHtml(cfg.visionLLM.apiKey)}"
                     placeholder="留空则降级纯DOM"
                     class="w-full rounded-lg border border-slate-200 bg-white pl-2.5 pr-10 py-1.5 text-xs text-slate-900 focus:border-blue-500 focus:outline-none"
@@ -429,6 +477,75 @@ function renderDashboardView(): string {
     runtimeStatus.state !== 'IDLE' && runtimeStatus.state !== 'COMPLETED';
   const vp = runtimeStatus.progress.videoProgress;
   const latestLogs = logs.slice(-5).reverse();
+  const runningTabsCount = state.allTabStatuses.filter(
+    (t) => t.state !== 'IDLE' && t.state !== 'COMPLETED',
+  ).length;
+
+  const multiTabSectionHtml =
+    state.allTabStatuses.length > 0
+      ? `
+      <!-- 2.5 多课程并行队列 -->
+      <section class="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-slate-800">
+            多课程并行队列 (运行中 ${runningTabsCount} / ${state.maxConcurrentTabs})
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button id="btn-start-all-tabs" type="button" class="rounded border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100 cursor-pointer">全部启动</button>
+            ${
+              runningTabsCount > 0
+                ? '<button id="btn-stop-all-tabs" type="button" class="rounded border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-100 cursor-pointer">全部停止</button>'
+                : ''
+            }
+          </div>
+        </div>
+        <div class="space-y-1.5">
+          ${state.allTabStatuses
+            .map((tab) => {
+              const tabId = tab.tabId;
+              const isCur = tabId !== undefined && tabId === state.activeTabId;
+              const tabRunning = tab.state !== 'IDLE' && tab.state !== 'COMPLETED';
+              const meta = getFsmStateMeta(tab.state);
+              const tabVp = tab.progress.videoProgress;
+              const titleText =
+                tab.tabTitle || tab.progress.currentNodeTitle || tab.pageUrl || '课程页面';
+              return `
+                <div class="flex items-center justify-between gap-2 rounded-lg border px-2 py-1.5 ${
+                  isCur ? 'border-blue-300 bg-blue-50/40' : 'border-slate-100 bg-slate-50/60'
+                }">
+                  <div class="min-w-0 flex-1 space-y-0.5">
+                    <div class="flex items-center gap-1.5">
+                      <span class="rounded border border-slate-200 bg-white px-1 text-[10px] text-slate-600 shrink-0">${escapeHtml(getPlatformLabel(tab.platform))}</span>
+                      <span class="text-[11px] font-medium text-slate-800 truncate">${escapeHtml(titleText)}</span>
+                    </div>
+                    <div class="flex items-center gap-1.5 text-[10px] text-slate-500">
+                      <span class="rounded border px-1 ${toneBadgeClass(meta.tone)}">${escapeHtml(meta.label)}</span>
+                      ${tabVp ? `<span class="tabular-nums text-emerald-700">${tabVp.percent}%</span>` : ''}
+                      ${isCur ? '<span class="text-blue-600 font-medium">当前页</span>' : ''}
+                    </div>
+                  </div>
+                  ${
+                    tabId !== undefined
+                      ? `
+                    <div class="flex items-center gap-1 shrink-0">
+                      <button type="button" data-focus-tab="${tabId}" class="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100 cursor-pointer">切页</button>
+                      ${
+                        tabRunning
+                          ? `<button type="button" data-stop-tab="${tabId}" class="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 hover:bg-rose-100 cursor-pointer">停止</button>`
+                          : `<button type="button" data-start-tab="${tabId}" class="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100 cursor-pointer">启动</button>`
+                      }
+                    </div>
+                  `
+                      : ''
+                  }
+                </div>
+              `;
+            })
+            .join('')}
+        </div>
+      </section>
+    `
+      : '';
 
   return `
     <div class="flex-1 overflow-y-auto xcz-scroll p-3 space-y-2.5">
@@ -521,6 +638,8 @@ function renderDashboardView(): string {
             : ''
         }
       </section>
+
+      ${multiTabSectionHtml}
 
       <!-- 3. 模块化独立开关 -->
       <section class="rounded-xl border border-slate-200 bg-white p-3 space-y-2.5">
@@ -711,6 +830,9 @@ function renderLogsView(): string {
 
 function render(): void {
   if (!appEl) return;
+  if (!state.config.onboardingCompleted || state.activeTab === 'settings') {
+    readDraftInputs(false);
+  }
   const onboarded = state.config.onboardingCompleted;
   const platformLabel = getPlatformLabel(state.runtimeStatus.platform);
 
@@ -776,45 +898,35 @@ function render(): void {
     bodyHtml = renderLogsView();
   }
 
-  const toastHtml = state.toast
-    ? `
-      <div class="pointer-events-none fixed bottom-3 left-3 right-3 flex justify-center">
-        <div class="rounded-lg border px-3 py-1.5 text-xs font-medium shadow-sm ${
-          state.toast.ok
-            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-            : 'border-rose-200 bg-rose-50 text-rose-800'
-        }">${escapeHtml(state.toast.text)}</div>
-      </div>
-    `
-    : '';
-
   const prevScrollEl = appEl.querySelector('.xcz-scroll') as HTMLElement | null;
   const prevScrollTop = prevScrollEl?.scrollTop ?? 0;
 
-  appEl.innerHTML = `${headerHtml}${bodyHtml}${toastHtml}`;
+  appEl.innerHTML = `${headerHtml}${bodyHtml}`;
 
   const nextScrollEl = appEl.querySelector('.xcz-scroll') as HTMLElement | null;
   if (nextScrollEl && prevScrollTop > 0) {
     nextScrollEl.scrollTop = prevScrollTop;
   }
   bindEvents();
+  renderToastOnly();
 }
 
-function readDraftInputs(): void {
+function readDraftInputs(trimValues = true): void {
+  const norm = (val: string): string => (trimValues ? val.trim() : val);
   const baseUrlEl = document.getElementById('cfg-text-baseurl') as HTMLInputElement | null;
   const modelEl = document.getElementById('cfg-text-model') as HTMLInputElement | null;
   const keyEl = document.getElementById('cfg-text-key') as HTMLInputElement | null;
 
-  if (baseUrlEl) state.draftConfig.textLLM.baseUrl = baseUrlEl.value.trim();
-  if (modelEl) state.draftConfig.textLLM.model = modelEl.value.trim();
-  if (keyEl) state.draftConfig.textLLM.apiKey = keyEl.value.trim();
+  if (baseUrlEl) state.draftConfig.textLLM.baseUrl = norm(baseUrlEl.value);
+  if (modelEl) state.draftConfig.textLLM.model = norm(modelEl.value);
+  if (keyEl) state.draftConfig.textLLM.apiKey = norm(keyEl.value);
 
   const visionBaseEl = document.getElementById('cfg-vision-baseurl') as HTMLInputElement | null;
   const visionModelEl = document.getElementById('cfg-vision-model') as HTMLInputElement | null;
   const visionKeyEl = document.getElementById('cfg-vision-key') as HTMLInputElement | null;
-  if (visionBaseEl) state.draftConfig.visionLLM.baseUrl = visionBaseEl.value.trim();
-  if (visionModelEl) state.draftConfig.visionLLM.model = visionModelEl.value.trim();
-  if (visionKeyEl) state.draftConfig.visionLLM.apiKey = visionKeyEl.value.trim();
+  if (visionBaseEl) state.draftConfig.visionLLM.baseUrl = norm(visionBaseEl.value);
+  if (visionModelEl) state.draftConfig.visionLLM.model = norm(visionModelEl.value);
+  if (visionKeyEl) state.draftConfig.visionLLM.apiKey = norm(visionKeyEl.value);
 
   const healMaxEl = document.getElementById('cfg-heal-max') as HTMLInputElement | null;
   const healWatchdogEl = document.getElementById('cfg-heal-watchdog') as HTMLInputElement | null;
@@ -871,15 +983,18 @@ async function runConnectivityTest(target: 'text' | 'vision'): Promise<void> {
   }
 }
 
-async function dispatchEngineCommand(command: EngineCommand): Promise<boolean> {
+async function dispatchEngineCommand(
+  command: EngineCommand,
+  explicitTabId?: number,
+): Promise<boolean> {
   let ok = false;
   try {
     const res = await sendMessage({
       type: 'ENGINE_CONTROL',
-      payload: { command },
+      payload: { command, tabId: explicitTabId },
     });
     ok = res.ok;
-    if (res.status) {
+    if (res.status && (explicitTabId === undefined || explicitTabId === state.activeTabId)) {
       state.runtimeStatus = res.status;
     }
     if (!res.ok && res.error) {
@@ -967,6 +1082,25 @@ function bindEvents(): void {
     });
   });
 
+  for (const inputId of [
+    'cfg-text-baseurl',
+    'cfg-text-model',
+    'cfg-text-key',
+    'cfg-vision-baseurl',
+    'cfg-vision-model',
+    'cfg-vision-key',
+    'cfg-heal-max',
+    'cfg-heal-watchdog',
+  ]) {
+    const inputEl = document.getElementById(inputId);
+    inputEl?.addEventListener('input', () => {
+      readDraftInputs(false);
+    });
+    inputEl?.addEventListener('change', () => {
+      readDraftInputs(true);
+    });
+  }
+
   document.getElementById('toggle-text-key')?.addEventListener('click', () => {
     readDraftInputs();
     state.showTextKey = !state.showTextKey;
@@ -1012,6 +1146,7 @@ function bindEvents(): void {
       state.config = await saveConfig(state.draftConfig);
       state.draftConfig = cloneConfig(state.config);
       state.activeTab = 'dashboard';
+      render();
       showToast('配置已保存，欢迎使用！');
     })();
   });
@@ -1023,13 +1158,28 @@ function bindEvents(): void {
       state.config = await saveConfig({
         switches: { ...state.config.switches, masterEnabled: nextVal },
       });
-      const ok = await dispatchEngineCommand(nextVal ? 'START' : 'STOP');
-      if (nextVal && !ok) {
-        state.config = await saveConfig({
-          switches: { ...state.config.switches, masterEnabled: false },
-        });
-        render();
+      if (nextVal) {
+        let ok = false;
+        if (state.runtimeStatus.platform !== 'unknown') {
+          ok = await dispatchEngineCommand(
+            'START',
+            state.runtimeStatus.tabId ?? state.activeTabId,
+          );
+        } else {
+          const allRes = await sendMessage({ type: 'START_ALL_COURSE_TABS' });
+          ok = allRes.ok;
+          showToast(allRes.message, allRes.ok);
+        }
+        if (!ok) {
+          state.config = await saveConfig({
+            switches: { ...state.config.switches, masterEnabled: false },
+          });
+        }
+      } else {
+        await sendMessage({ type: 'STOP_ALL_COURSE_TABS' });
       }
+      await refreshTelemetry();
+      render();
     })();
   });
 
@@ -1099,23 +1249,77 @@ function bindEvents(): void {
     void (async () => {
       await clearSelectorOverrides();
       state.hotPatchCount = 0;
+      render();
       showToast('已重置动态选择器热修复缓存');
     })();
   });
 
   document.getElementById('btn-engine-pause')?.addEventListener('click', () => {
-    void dispatchEngineCommand('PAUSE');
+    void dispatchEngineCommand('PAUSE', state.runtimeStatus.tabId ?? state.activeTabId);
   });
   document.getElementById('btn-engine-resume')?.addEventListener('click', () => {
-    void dispatchEngineCommand('RESUME');
+    void dispatchEngineCommand('RESUME', state.runtimeStatus.tabId ?? state.activeTabId);
   });
   document.getElementById('btn-engine-stop')?.addEventListener('click', () => {
     void (async () => {
-      state.config = await saveConfig({
-        switches: { ...state.config.switches, masterEnabled: false },
-      });
-      await dispatchEngineCommand('STOP');
+      await dispatchEngineCommand('STOP', state.runtimeStatus.tabId ?? state.activeTabId);
+      await refreshTelemetry();
     })();
+  });
+
+  document.getElementById('btn-start-all-tabs')?.addEventListener('click', () => {
+    void (async () => {
+      const res = await sendMessage({ type: 'START_ALL_COURSE_TABS' });
+      showToast(res.message, res.ok);
+      await refreshTelemetry();
+      render();
+    })();
+  });
+
+  document.getElementById('btn-stop-all-tabs')?.addEventListener('click', () => {
+    void (async () => {
+      const res = await sendMessage({ type: 'STOP_ALL_COURSE_TABS' });
+      showToast(`已停止 ${res.stoppedTabIds.length} 个托管课程页`);
+      await refreshTelemetry();
+      render();
+    })();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-focus-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tabId = Number(btn.dataset.focusTab);
+      if (!Number.isFinite(tabId)) return;
+      void (async () => {
+        try {
+          await chrome.tabs.update(tabId, { active: true });
+          await refreshTelemetry();
+        } catch {
+          showToast('无法切换到目标标签页（可能已被关闭）', false);
+        }
+      })();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-start-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tabId = Number(btn.dataset.startTab);
+      if (!Number.isFinite(tabId)) return;
+      void (async () => {
+        await dispatchEngineCommand('START', tabId);
+        await refreshTelemetry();
+      })();
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>('[data-stop-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const tabId = Number(btn.dataset.stopTab);
+      if (!Number.isFinite(tabId)) return;
+      void (async () => {
+        await dispatchEngineCommand('STOP', tabId);
+        await refreshTelemetry();
+      })();
+    });
   });
 
   document.getElementById('btn-jump-logs')?.addEventListener('click', () => {
@@ -1157,6 +1361,7 @@ function bindEvents(): void {
     void (async () => {
       await sendMessage({ type: 'LOG_CLEAR' });
       state.logs = [];
+      render();
       showToast('已清空本地日志');
     })();
   });
@@ -1164,19 +1369,38 @@ function bindEvents(): void {
 
 async function refreshTelemetry(): Promise<void> {
   try {
-    const [statusRes, logRes, selectors] = await Promise.all([
+    const [statusRes, allTabsRes, logRes, selectors] = await Promise.all([
       sendMessage({ type: 'ENGINE_CONTROL', payload: { command: 'GET_STATUS' } }),
+      sendMessage({ type: 'GET_ALL_TAB_STATUSES' }),
       sendMessage({ type: 'LOG_QUERY', payload: { limit: 120 } }),
       getDynamicSelectors(),
     ]);
-    if (statusRes.ok && statusRes.status) {
+    if (allTabsRes.ok) {
+      state.allTabStatuses = allTabsRes.tabs;
+      state.activeTabId = allTabsRes.activeTabId;
+      state.maxConcurrentTabs = allTabsRes.maxConcurrentTabs || MAX_CONCURRENT_TABS;
+    }
+    const activeTabEntry =
+      state.activeTabId !== undefined
+        ? state.allTabStatuses.find((t) => t.tabId === state.activeTabId)
+        : undefined;
+    if (activeTabEntry) {
+      state.runtimeStatus = activeTabEntry;
+    } else if (statusRes.ok && statusRes.status) {
       state.runtimeStatus = statusRes.status;
     }
     if (logRes.ok) {
       state.logs = logRes.entries;
     }
     state.hotPatchCount = Object.keys(selectors).length;
-    if (state.activeTab !== 'settings' && state.config.onboardingCompleted) {
+    if (
+      shouldAutoRenderOnStatusUpdate({
+        onboardingCompleted: state.config.onboardingCompleted,
+        activeTab: state.activeTab,
+        isEditingFormControl: isEditingFormControl(),
+      }) ||
+      (state.config.onboardingCompleted && state.activeTab === 'logs' && !isEditingFormControl())
+    ) {
       render();
     }
   } catch {
@@ -1201,14 +1425,46 @@ async function bootstrap(): Promise<void> {
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    const statusChange = changes[STORAGE_KEYS.RUNTIME_STATUS];
-    if (statusChange?.newValue) {
-      state.runtimeStatus = statusChange.newValue as EngineRuntimeStatus;
-      if (state.activeTab === 'dashboard') {
-        render();
+    let shouldRefreshUi = false;
+
+    const tabStatusesChange = changes[STORAGE_KEYS.TAB_STATUSES];
+    if (tabStatusesChange?.newValue) {
+      const tabMap = tabStatusesChange.newValue as TabStatusMap;
+      if (state.allTabStatuses.length > 0) {
+        state.allTabStatuses = state.allTabStatuses.map((existing) =>
+          existing.tabId !== undefined && tabMap[String(existing.tabId)]
+            ? tabMap[String(existing.tabId)]!
+            : existing,
+        );
       }
+      if (state.activeTabId !== undefined && tabMap[String(state.activeTabId)]) {
+        state.runtimeStatus = tabMap[String(state.activeTabId)]!;
+      }
+      shouldRefreshUi = true;
+    }
+
+    const statusChange = changes[STORAGE_KEYS.RUNTIME_STATUS];
+    if (statusChange?.newValue && state.activeTabId === undefined) {
+      state.runtimeStatus = statusChange.newValue as EngineRuntimeStatus;
+      shouldRefreshUi = true;
+    }
+
+    if (
+      shouldRefreshUi &&
+      shouldAutoRenderOnStatusUpdate({
+        onboardingCompleted: state.config.onboardingCompleted,
+        activeTab: state.activeTab,
+        isEditingFormControl: isEditingFormControl(),
+      })
+    ) {
+      render();
     }
   });
+
+  const onTabActivated = (): void => {
+    void refreshTelemetry();
+  };
+  chrome.tabs?.onActivated?.addListener(onTabActivated);
 
   pollTimer = setInterval(() => {
     void refreshTelemetry();
@@ -1216,6 +1472,7 @@ async function bootstrap(): Promise<void> {
 
   window.addEventListener('unload', () => {
     if (pollTimer) clearInterval(pollTimer);
+    chrome.tabs?.onActivated?.removeListener(onTabActivated);
   });
 }
 

@@ -9,10 +9,13 @@
 
 export const XCZ_ANCHOR_ATTR = 'data-xcz-id' as const;
 export const BRIDGE_NAMESPACE = '__XCZ_LEARNING_ASSISTANT__' as const;
+export const MAX_CONCURRENT_TABS = 5 as const;
 
 export const STORAGE_KEYS = {
   CONFIG: 'xcz_config',
   RUNTIME_STATUS: 'xcz_runtime_status',
+  TAB_STATUSES: 'xcz_tab_statuses',
+  MANAGED_TABS: 'xcz_managed_tabs',
   DYNAMIC_SELECTORS: 'xcz_dynamic_selectors',
   QUIZ_CACHE: 'xcz_quiz_cache',
 } as const;
@@ -170,6 +173,7 @@ export interface EngineRuntimeStatus {
   state: FsmState;
   platform: PlatformId;
   tabId?: number;
+  tabTitle?: string;
   pageUrl?: string;
   progress: RuntimeProgress;
   consecutiveHealingCount: number;
@@ -177,6 +181,16 @@ export interface EngineRuntimeStatus {
   lastAction?: string;
   updatedAt: number;
 }
+
+export interface ManagedTabEntry {
+  tabId: number;
+  platform: PlatformId;
+  autoResume: boolean;
+  startedAt: number;
+}
+
+export type TabStatusMap = Record<string, EngineRuntimeStatus>;
+export type ManagedTabMap = Record<string, ManagedTabEntry>;
 
 // ============================================================================
 // 4. 答题与口语任务契约
@@ -499,6 +513,10 @@ export type RuntimeMessage =
       payload: { command: EngineCommand; tabId?: number };
     }
   | { type: 'ENGINE_STATUS_UPDATE'; payload: EngineRuntimeStatus }
+  | { type: 'GET_ALL_TAB_STATUSES' }
+  | { type: 'START_ALL_COURSE_TABS' }
+  | { type: 'STOP_ALL_COURSE_TABS' }
+  | { type: 'CHECK_TAB_AUTO_START' }
   | { type: 'OPEN_SIDEPANEL'; payload?: { windowId?: number } }
   | { type: 'LOG_APPEND'; payload: Omit<LogEntry, 'id'> }
   | { type: 'LOG_QUERY'; payload?: LogQueryOptions }
@@ -524,6 +542,28 @@ export interface RuntimeResponseMap {
     error?: string;
   };
   ENGINE_STATUS_UPDATE: { ok: boolean };
+  GET_ALL_TAB_STATUSES: {
+    ok: boolean;
+    tabs: EngineRuntimeStatus[];
+    activeTabId?: number;
+    maxConcurrentTabs: number;
+  };
+  START_ALL_COURSE_TABS: {
+    ok: boolean;
+    startedTabIds: number[];
+    skippedCount: number;
+    message: string;
+  };
+  STOP_ALL_COURSE_TABS: {
+    ok: boolean;
+    stoppedTabIds: number[];
+  };
+  CHECK_TAB_AUTO_START: {
+    ok: boolean;
+    shouldStart: boolean;
+    tabId?: number;
+    reason?: string;
+  };
   OPEN_SIDEPANEL: { ok: boolean; error?: string };
   LOG_APPEND: { ok: boolean };
   LOG_QUERY: { ok: boolean; entries: LogEntry[]; error?: string };

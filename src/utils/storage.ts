@@ -3,6 +3,8 @@ import {
   STORAGE_KEYS,
   type EngineRuntimeStatus,
   type ExtensionConfig,
+  type ManagedTabMap,
+  type TabStatusMap,
 } from '@/types/contracts';
 
 export function createDefaultConfig(): ExtensionConfig {
@@ -151,6 +153,26 @@ export async function saveRuntimeStatus(status: EngineRuntimeStatus): Promise<vo
       updatedAt: Date.now(),
     },
   });
+}
+
+export async function getTabStatuses(): Promise<TabStatusMap> {
+  const result = await chrome.storage.local.get(STORAGE_KEYS.TAB_STATUSES);
+  const stored = result[STORAGE_KEYS.TAB_STATUSES] as TabStatusMap | undefined;
+  return stored ?? {};
+}
+
+export async function saveTabStatuses(map: TabStatusMap): Promise<void> {
+  await chrome.storage.local.set({ [STORAGE_KEYS.TAB_STATUSES]: map });
+}
+
+export async function getManagedTabs(): Promise<ManagedTabMap> {
+  const result = await chrome.storage.local.get(STORAGE_KEYS.MANAGED_TABS);
+  const stored = result[STORAGE_KEYS.MANAGED_TABS] as ManagedTabMap | undefined;
+  return stored ?? {};
+}
+
+export async function saveManagedTabs(map: ManagedTabMap): Promise<void> {
+  await chrome.storage.local.set({ [STORAGE_KEYS.MANAGED_TABS]: map });
 }
 
 export function subscribeConfigChanges(listener: (config: ExtensionConfig) => void): () => void {

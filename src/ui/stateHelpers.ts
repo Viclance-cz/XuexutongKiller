@@ -121,3 +121,15 @@ export function escapeHtml(raw: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
+
+export function shouldAutoRenderOnStatusUpdate(params: {
+  onboardingCompleted: boolean;
+  activeTab: 'dashboard' | 'settings' | 'logs';
+  isEditingFormControl: boolean;
+}): boolean {
+  return (
+    params.onboardingCompleted &&
+    params.activeTab === 'dashboard' &&
+    !params.isEditingFormControl
+  );
+}

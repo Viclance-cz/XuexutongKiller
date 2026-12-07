@@ -2,11 +2,14 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { resolveAdapterForUrl } from '../src/adapters';
 import { detectEncryptedFont, queryWithHotPatch } from '../src/adapters/baseAdapter';
 import {
+  collectChaoxingVideoSlots,
   evaluateAttachmentElement,
   evaluateChaoxingBadgeElements,
+  evaluateVideoSlotCompletion,
   extractChaoxingOptionsFromContainer,
   isChaoxingStudyUrl,
 } from '../src/adapters/chaoxingAdapter';
+import { handleChaoxingVideoQuiz } from '../src/adapters/chaoxingVideoQuiz';
 import { isUnipusDiscussionText, isUnipusStudyUrl } from '../src/adapters/unipusAdapter';
 import { STORAGE_KEYS } from '../src/types/contracts';
 
@@ -333,5 +336,246 @@ describe('extractChaoxingOptionsFromContainer', () => {
       'C:C. 國',
       'D:D. 園',
     ]);
+  });
+});
+
+describe('Chaoxing multi-video slots & isolation', () => {
+  test('collects multiple video slots in DOM order and isolates completion status', () => {
+    const v1 = { tagName: 'VIDEO', duration: 120, ended: false } as unknown as HTMLVideoElement;
+    const v2 = { tagName: 'VIDEO', duration: 90, ended: true } as unknown as HTMLVideoElement;
+
+    const makeVideoDoc = (videoEl: HTMLVideoElement): Document =>
+      ({
+        defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+        documentElement: { clientWidth: 1280 },
+        querySelector: (sel: string) => (sel.includes('video') ? videoEl : null),
+        querySelectorAll: (sel: string) => (sel === 'iframe, frame' ? [] : sel === 'video' ? [videoEl] : []),
+      }) as unknown as Document;
+
+    const childDoc1 = makeVideoDoc(v1);
+    const childDoc2 = makeVideoDoc(v2);
+
+    const iframe1 = {
+      contentDocument: childDoc1,
+      matches: () => true,
+    } as unknown as HTMLIFrameElement;
+    const iframe2 = {
+      contentDocument: childDoc2,
+      matches: () => true,
+    } as unknown as HTMLIFrameElement;
+
+    const att1 = {
+      classList: { contains: () => false },
+      querySelector: (sel: string) => {
+        if (sel.includes('iframe')) return iframe1;
+        if (sel === '.ans-job-icon') return { getAttribute: () => '任务点未完成' };
+        return null;
+      },
+      querySelectorAll: () => [],
+    } as unknown as Element;
+
+    const att2 = {
+      classList: { contains: (c: string) => c === 'ans-job-finished' },
+      querySelector: (sel: string) => {
+        if (sel.includes('iframe')) return iframe2;
+        if (sel === '.ans-job-icon') return { getAttribute: () => '任务点已完成' };
+        return null;
+      },
+      querySelectorAll: () => [],
+    } as unknown as Element;
+
+    const rootDoc = {
+      defaultView: { getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }) },
+      documentElement: { clientWidth: 1280 },
+      querySelectorAll: (sel: string) => {
+        if (sel === '.ans-attach-ct') return [att1, att2];
+        if (sel === 'iframe, frame') return [iframe1, iframe2];
+        return [];
+      },
+    } as unknown as Document;
+
+    const slots = collectChaoxingVideoSlots(rootDoc);
+    expect(slots).toHaveLength(2);
+    expect(slots[0]?.video).toBe(v1);
+    expect(slots[1]?.video).toBe(v2);
+
+    expect(evaluateVideoSlotCompletion(slots[0]!, { totalSlots: 2 })).toBe('unfinished');
+    expect(evaluateVideoSlotCompletion(slots[1]!, { totalSlots: 2 })).toBe('completed');
+  });
+
+  test('tracks two inline videos in one document via WeakSet without skipping first', () => {
+    const makeVisibleVideo = (id: string): HTMLVideoElement =>
+      ({
+        id,
+        tagName: 'VIDEO',
+        duration: 60,
+        ended: false,
+        getBoundingClientRect: () => ({ width: 400, height: 225, left: 0, top: 0 }),
+      }) as unknown as HTMLVideoElement;
+
+    const v1 = makeVisibleVideo('v1');
+    const v2 = makeVisibleVideo('v2');
+    v1.ownerDocument = undefined as unknown as Document;
+    v2.ownerDocument = undefined as unknown as Document;
+
+    (globalThis as Record<string, unknown>).window = {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+
+    const doc = {
+      documentElement: { clientWidth: 1280 },
+      defaultView: (globalThis as Record<string, unknown>).window,
+      querySelector: () => null,
+      querySelectorAll: (sel: string) => (sel === 'video' ? [v1, v2] : []),
+    } as unknown as Document;
+
+    const slots = collectChaoxingVideoSlots(doc);
+    expect(slots).toHaveLength(2);
+    expect(slots[0]?.video).toBe(v1);
+    expect(slots[1]?.video).toBe(v2);
+
+    const completed = new WeakSet<HTMLVideoElement>();
+    expect(
+      evaluateVideoSlotCompletion(slots[0]!, { totalSlots: 2, completedVideos: completed }),
+    ).toBe('unknown');
+    completed.add(v1);
+    expect(
+      evaluateVideoSlotCompletion(slots[0]!, { totalSlots: 2, completedVideos: completed }),
+    ).toBe('completed');
+    expect(
+      evaluateVideoSlotCompletion(slots[1]!, { totalSlots: 2, completedVideos: completed }),
+    ).toBe('unknown');
+  });
+});
+
+describe('Chaoxing in-video pop-up quiz solver', () => {
+  function buildMockVideoQuizDoc(correctLabel: string | null) {
+    let quizVisible = true;
+    const inputs: Array<{
+      type: string;
+      value: string;
+      checked: boolean;
+      parentElement: Element | null;
+      click: () => void;
+      dispatchEvent: () => boolean;
+    }> = [];
+
+    const makeOptionRow = (label: string, text: string) => {
+      const input = {
+        type: 'radio',
+        value: label,
+        checked: false,
+        parentElement: null as Element | null,
+        click() {
+          for (const other of inputs) other.checked = false;
+          input.checked = true;
+        },
+        dispatchEvent: () => true,
+      };
+      const row = {
+        textContent: `${label}. ${text}`,
+        matches: (sel: string) => sel.includes('ans-videoquiz-opt'),
+        contains: () => false,
+        querySelector: (sel: string) => {
+          if (sel.includes('radio')) return input;
+          return null;
+        },
+        getBoundingClientRect: () => ({ width: 200, height: 30, left: 0, top: 0 }),
+      } as unknown as Element;
+      input.parentElement = row;
+      inputs.push(input);
+      return row;
+    };
+
+    const optA = makeOptionRow('A', 'Wrong option');
+    const optB = makeOptionRow('B', 'Correct option');
+
+    const submitBtn = {
+      textContent: '提交',
+      click() {
+        const picked = inputs.find((i) => i.checked)?.value;
+        if (correctLabel && picked === correctLabel) {
+          quizVisible = false;
+        }
+      },
+      getBoundingClientRect: () => ({ width: 80, height: 32, left: 0, top: 0 }),
+    } as unknown as Element;
+
+    const titleEl = { textContent: 'Which one is right?' } as unknown as Element;
+    const container = {
+      querySelector: (sel: string) => {
+        if (sel.includes('title')) return titleEl;
+        if (sel.includes('submit')) return submitBtn;
+        if (sel.includes('radio')) return inputs[0];
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (sel.includes('ans-videoquiz-opts') || sel.includes('ans-videoquiz-opt')) {
+          return [optA, optB];
+        }
+        return [];
+      },
+      classList: { contains: () => false },
+      getBoundingClientRect: () => ({ width: 400, height: 240, left: 0, top: 0 }),
+    } as unknown as Element;
+
+    (globalThis as Record<string, unknown>).window = {
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1' }),
+    };
+
+    const doc = {
+      documentElement: { clientWidth: 1280 },
+      defaultView: (globalThis as Record<string, unknown>).window,
+      querySelector: (sel: string) => {
+        if (!quizVisible) return null;
+        if (sel === '.ans-videoquiz' || sel.includes('ans-videoquiz-opt')) return container;
+        return null;
+      },
+      querySelectorAll: (sel: string) => {
+        if (!quizVisible) return [];
+        if (sel === '.ans-videoquiz') return [container];
+        return [];
+      },
+    } as unknown as Document;
+
+    return { doc, inputs };
+  }
+
+  test('solves in-video pop-up quiz via AI on first attempt', async () => {
+    const { doc, inputs } = buildMockVideoQuizDoc('B');
+    const result = await handleChaoxingVideoQuiz(doc, {
+      waitAfterSubmitMs: 5,
+      solveQuizFn: async (qs) => ({
+        answers: [{ questionId: qs[0]!.id, type: 'single_choice', selectedLabels: ['B'] }],
+        degradedOnEncryptedFont: false,
+        routeUsed: 'text',
+      }),
+    });
+    expect(result).toBe('solved');
+    expect(inputs[1]?.checked).toBe(true);
+  });
+
+  test('falls back to deterministic option retry when AI picks wrong answer', async () => {
+    const { doc } = buildMockVideoQuizDoc('B');
+    const result = await handleChaoxingVideoQuiz(doc, {
+      waitAfterSubmitMs: 5,
+      solveQuizFn: async (qs) => ({
+        answers: [{ questionId: qs[0]!.id, type: 'single_choice', selectedLabels: ['A'] }],
+        degradedOnEncryptedFont: false,
+        routeUsed: 'text',
+      }),
+    });
+    expect(result).toBe('solved');
+  });
+
+  test('returns unsolvable so caller can auto-skip blocked video', async () => {
+    const { doc } = buildMockVideoQuizDoc(null);
+    const result = await handleChaoxingVideoQuiz(doc, {
+      waitAfterSubmitMs: 5,
+      solveQuizFn: async () => {
+        throw new Error('offline');
+      },
+    });
+    expect(result).toBe('unsolvable');
   });
 });

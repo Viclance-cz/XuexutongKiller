@@ -9,6 +9,7 @@ import {
   waitForCondition,
   type FrameDocEntry,
 } from '@/adapters/baseAdapter';
+import { handleChaoxingVideoQuiz } from '@/adapters/chaoxingVideoQuiz';
 import type {
   AdapterTaskResult,
   CourseNode,
@@ -22,8 +23,11 @@ import type {
 } from '@/types/contracts';
 import { gaussianDelay, humanClick, humanType, sleep } from '@/utils/humanize';
 import { createLogger } from '@/utils/logger';
+import { isChaoxingStudyUrl } from '@/utils/platformUrls';
 import { removeSelectorOverride } from '@/utils/selectorStore';
 import { decryptChaoxingFontForDoc, decryptElementTextWithMap } from '@/utils/cxFontDecryptor';
+
+export { isChaoxingStudyUrl };
 
 const logger = createLogger('ChaoxingAdapter', { platform: 'chaoxing' });
 
@@ -203,31 +207,195 @@ function getScopedBadgeDocs(targetDoc?: Document): Document[] {
   return Array.from(new Set([targetDoc, ...allDocs]));
 }
 
-export function isChaoxingStudyUrl(url: string): boolean {
-  let hostname = '';
-  let pathname = url;
-  try {
-    const parsed = new URL(url);
-    hostname = parsed.hostname.toLowerCase();
-    pathname = parsed.pathname.toLowerCase();
-  } catch {
-    pathname = url.toLowerCase();
+export interface ChaoxingVideoSlot {
+  index: number;
+  video: HTMLVideoElement | null;
+  videoDoc: Document | null;
+  attachmentEl: Element | null;
+  iframeEl: HTMLIFrameElement | null;
+  framePath: number[];
+}
+
+const VIDEO_ELEMENT_SELECTOR = 'video#video_html5_api, video.vjs-tech, #video video, video';
+const VIDEO_IFRAME_SELECTOR =
+  'iframe.ans-insertvideo-online, iframe[src*="/ananas/modules/video"], iframe[module="insertvideo"]';
+
+function findVideoInDocument(doc: Document): HTMLVideoElement | null {
+  return doc.querySelector(VIDEO_ELEMENT_SELECTOR) as HTMLVideoElement | null;
+}
+
+function isVideoAttachment(att: Element): boolean {
+  if (att.querySelector(VIDEO_IFRAME_SELECTOR) !== null) return true;
+  if (findVideoInDocument(att as unknown as Document) !== null) return true;
+  const iframes = Array.from(att.querySelectorAll('iframe'));
+  for (const frame of iframes) {
+    try {
+      const childDoc = (frame as HTMLIFrameElement).contentDocument;
+      if (childDoc && findVideoInDocument(childDoc) !== null) {
+        return true;
+      }
+    } catch {
+      // Cross-origin frame
+    }
+  }
+  return false;
+}
+
+/**
+ * 按 DOM 从上到下的确定性顺序收集当前学习页中所有视频槽位（支持同页双视频/多视频及延迟加载 iframe）
+ */
+export function collectChaoxingVideoSlots(rootDoc: Document = document): ChaoxingVideoSlot[] {
+  const docs = getSameOriginDocuments(rootDoc, 5);
+  const slots: ChaoxingVideoSlot[] = [];
+  const seenAttachments = new Set<Element>();
+  const seenVideos = new Set<HTMLVideoElement>();
+  const slotByAttachment = new Map<Element, ChaoxingVideoSlot>();
+
+  for (const entry of docs) {
+    const attachments = Array.from(entry.doc.querySelectorAll('.ans-attach-ct'));
+    for (const att of attachments) {
+      if (seenAttachments.has(att) || !isVideoAttachment(att)) continue;
+      seenAttachments.add(att);
+
+      const iframeEl = (att.querySelector(VIDEO_IFRAME_SELECTOR) ??
+        att.querySelector('iframe')) as HTMLIFrameElement | null;
+      let videoDoc: Document | null = null;
+      let video: HTMLVideoElement | null = null;
+      let framePath = entry.framePath;
+
+      if (iframeEl) {
+        try {
+          const childDoc = iframeEl.contentDocument ?? null;
+          if (childDoc) {
+            videoDoc = childDoc;
+            const allFrames = Array.from(entry.doc.querySelectorAll('iframe, frame'));
+            const frameIdx = allFrames.indexOf(iframeEl);
+            if (frameIdx >= 0) {
+              framePath = [...entry.framePath, frameIdx];
+            }
+            const directChildVideo = findVideoInDocument(childDoc);
+            if (directChildVideo) {
+              video = directChildVideo;
+            } else {
+              const nestedDocs = getSameOriginDocuments(childDoc, 2);
+              for (const nd of nestedDocs) {
+                const nv = findVideoInDocument(nd.doc);
+                if (nv) {
+                  video = nv;
+                  videoDoc = nd.doc;
+                  framePath = [...framePath, ...nd.framePath];
+                  break;
+                }
+              }
+            }
+          }
+        } catch {
+          // Cross-origin or unloaded iframe
+        }
+      } else {
+        video = att.querySelector(VIDEO_ELEMENT_SELECTOR) as HTMLVideoElement | null;
+        if (video) {
+          videoDoc = entry.doc;
+        }
+      }
+
+      if (video) {
+        seenVideos.add(video);
+      }
+
+      const slot: ChaoxingVideoSlot = {
+        index: slots.length,
+        video,
+        videoDoc,
+        attachmentEl: att,
+        iframeEl,
+        framePath,
+      };
+      slots.push(slot);
+      slotByAttachment.set(att, slot);
+    }
+  }
+
+  for (const entry of docs) {
+    const videos = Array.from(entry.doc.querySelectorAll('video')) as HTMLVideoElement[];
+    for (const v of videos) {
+      if (seenVideos.has(v)) continue;
+      if (!isElementVisible(v)) continue;
+      seenVideos.add(v);
+
+      const owningAtt = getOwningAttachmentContainer(entry.doc);
+      if (owningAtt && slotByAttachment.has(owningAtt)) {
+        const existing = slotByAttachment.get(owningAtt)!;
+        if (!existing.video) {
+          existing.video = v;
+          existing.videoDoc = entry.doc;
+          existing.framePath = entry.framePath;
+        }
+        continue;
+      }
+
+      slots.push({
+        index: slots.length,
+        video: v,
+        videoDoc: entry.doc,
+        attachmentEl: owningAtt,
+        iframeEl: null,
+        framePath: entry.framePath,
+      });
+    }
+  }
+
+  return slots;
+}
+
+/**
+ * 隔离评估单个视频槽位的完成状态，严禁多视频节点下相邻视频的已完成徽章互相污染
+ */
+export function evaluateVideoSlotCompletion(
+  slot: ChaoxingVideoSlot,
+  options: {
+    totalSlots: number;
+    completedVideos?: WeakSet<HTMLVideoElement>;
+    skippedVideos?: WeakSet<HTMLVideoElement>;
+  },
+): 'completed' | 'unfinished' | 'unknown' {
+  if (
+    slot.video &&
+    (options.completedVideos?.has(slot.video) || options.skippedVideos?.has(slot.video))
+  ) {
+    return 'completed';
+  }
+
+  if (slot.attachmentEl) {
+    const attState = evaluateAttachmentElement(slot.attachmentEl);
+    if (attState === 'completed' || attState === 'unfinished') {
+      return attState;
+    }
+  }
+
+  if (slot.videoDoc) {
+    const localBadge = evaluateChaoxingBadgeElements([slot.videoDoc]);
+    if (localBadge === 'completed' || localBadge === 'unfinished') {
+      return localBadge;
+    }
   }
 
   if (
-    hostname === 'i.chaoxing.com' ||
-    /\/base\b|\/space\/index|\/mycourse\/stu\b|\/visit\/interaction/i.test(pathname)
+    slot.video &&
+    Number.isFinite(slot.video.duration) &&
+    slot.video.duration > 0 &&
+    slot.video.ended
   ) {
-    return false;
+    return 'completed';
   }
 
-  return /\/mycourse\/studentstudy|\/knowledge\/cards|\/work\/|\/exam\/|\/exam-ans\/|\/mooc2-ans\/work|\/mooc-ans\/work|\/ananas\/modules/i.test(
-    pathname,
-  );
+  return 'unknown';
 }
 
 export class ChaoxingAdapter implements ILearningAdapter {
   readonly platform = 'chaoxing' as const;
+  private completedVideoElements = new WeakSet<HTMLVideoElement>();
+  private skippedVideoElements = new WeakSet<HTMLVideoElement>();
 
   matches(url: string): boolean {
     try {
@@ -294,7 +462,8 @@ export class ChaoxingAdapter implements ILearningAdapter {
       if (depth >= 4) return false;
       const frames = Array.from(doc.querySelectorAll('iframe'));
       for (const frame of frames) {
-        if (!isElementVisible(frame)) continue;
+        const isVideoFrame = Boolean(frame.matches?.(VIDEO_IFRAME_SELECTOR));
+        if (!isElementVisible(frame) && !isVideoFrame) continue;
         const src = (frame.getAttribute('src') ?? '').trim();
         try {
           const childDoc = frame.contentDocument;
@@ -612,12 +781,17 @@ export class ChaoxingAdapter implements ILearningAdapter {
     };
 
     const hasUnfinishedVideo = async (): Promise<boolean> => {
-      for (const entry of docs) {
-        const video = entry.doc.querySelector(
-          'video#video_html5_api, #video video, video.vjs-tech, video',
-        );
-        if (video && isElementVisible(video)) {
-          if (!(await this.isVideoTaskCompleted(entry.doc))) {
+      const slots = collectChaoxingVideoSlots(document);
+      for (const slot of slots) {
+        const status = evaluateVideoSlotCompletion(slot, {
+          totalSlots: slots.length,
+          completedVideos: this.completedVideoElements,
+          skippedVideos: this.skippedVideoElements,
+        });
+        if (status === 'unfinished') return true;
+        if (status === 'unknown') {
+          if (slots.length > 1) return true;
+          if (!slot.videoDoc || !(await this.isVideoTaskCompleted(slot.videoDoc, slot, slots.length))) {
             return true;
           }
         }
@@ -629,7 +803,7 @@ export class ChaoxingAdapter implements ILearningAdapter {
     if (hasVisibleQuiz && hasUnfinishedQuiz()) {
       return 'QUIZ';
     }
-    if (hasVisibleVideo && (await hasUnfinishedVideo())) {
+    if (await hasUnfinishedVideo()) {
       return 'VIDEO';
     }
 
@@ -638,8 +812,8 @@ export class ChaoxingAdapter implements ILearningAdapter {
       return 'QUIZ';
     }
 
-    // 1. 优先判断可见视频播放器
-    if (hasVisibleVideo) {
+    // 1. 优先判断可见视频播放器或视频附件槽位
+    if (hasVisibleVideo || collectChaoxingVideoSlots(document).length > 0) {
       return 'VIDEO';
     }
 
@@ -703,24 +877,24 @@ export class ChaoxingAdapter implements ILearningAdapter {
     }
 
     if (taskType === 'VIDEO') {
-      const docs = getSameOriginDocuments(document, 5);
-      const videoDocs: Document[] = [];
-      for (const entry of docs) {
-        const video = entry.doc.querySelector(
-          'video#video_html5_api, #video video, video.vjs-tech, video',
-        );
-        if (video && isElementVisible(video)) {
-          videoDocs.push(entry.doc);
-        }
-      }
-      if (videoDocs.length === 0) return false;
+      const slots = collectChaoxingVideoSlots(document);
+      if (slots.length === 0) return false;
 
-      for (const vDoc of videoDocs) {
-        if (!(await this.isVideoTaskCompleted(vDoc))) {
-          return false;
+      for (const slot of slots) {
+        const status = evaluateVideoSlotCompletion(slot, {
+          totalSlots: slots.length,
+          completedVideos: this.completedVideoElements,
+          skippedVideos: this.skippedVideoElements,
+        });
+        if (status === 'unfinished') return false;
+        if (status === 'unknown') {
+          if (slots.length > 1) return false;
+          if (!slot.videoDoc || !(await this.isVideoTaskCompleted(slot.videoDoc, slot, slots.length))) {
+            return false;
+          }
         }
       }
-      if (evaluateChaoxingBadgeElements(getScopedBadgeDocs()) === 'unfinished') {
+      if (slots.length <= 1 && evaluateChaoxingBadgeElements(getScopedBadgeDocs()) === 'unfinished') {
         return false;
       }
       return true;
@@ -729,35 +903,71 @@ export class ChaoxingAdapter implements ILearningAdapter {
     return evaluateChaoxingBadgeElements(getScopedBadgeDocs()) === 'completed';
   }
 
-  private async isVideoTaskCompleted(videoDoc: Document): Promise<boolean> {
-    const owningAtt = getOwningAttachmentContainer(videoDoc);
+  private async isVideoTaskCompleted(
+    videoDoc: Document,
+    slot?: ChaoxingVideoSlot,
+    totalSlots = 1,
+  ): Promise<boolean> {
+    if (slot) {
+      const slotStatus = evaluateVideoSlotCompletion(slot, {
+        totalSlots,
+        completedVideos: this.completedVideoElements,
+        skippedVideos: this.skippedVideoElements,
+      });
+      if (slotStatus === 'completed') return true;
+      if (slotStatus === 'unfinished') return false;
+    }
+
+    const owningAtt = slot?.attachmentEl ?? getOwningAttachmentContainer(videoDoc);
     if (owningAtt) {
       const attState = evaluateAttachmentElement(owningAtt);
       if (attState === 'completed') return true;
       if (attState === 'unfinished') return false;
     }
 
-    const hotBadge = await queryWithHotPatch(
-      'chaoxing.taskStatusBadge',
-      ['.ans-job-icon[aria-label*="已完成"]'],
-      { visibleOnly: false },
-    );
-    if (hotBadge?.fromHotPatch) {
-      const label = hotBadge.element.getAttribute('aria-label') ?? '';
-      if (label.includes('已完成')) return true;
-      if (label.includes('未完成')) return false;
-    }
-
     const localBadge = evaluateChaoxingBadgeElements([videoDoc]);
     if (localBadge === 'unfinished') return false;
     if (localBadge === 'completed') return true;
 
-    const badgeState = evaluateChaoxingBadgeElements(getScopedBadgeDocs(videoDoc));
-    if (badgeState === 'unfinished') return false;
-    if (badgeState === 'completed') return true;
+    const video = slot?.video ?? videoDoc.querySelector('video');
+    if (video && (this.completedVideoElements.has(video) || this.skippedVideoElements.has(video))) {
+      return true;
+    }
 
-    const video = videoDoc.querySelector('video');
+    if (totalSlots <= 1) {
+      const hotBadge = await queryWithHotPatch(
+        'chaoxing.taskStatusBadge',
+        ['.ans-job-icon[aria-label*="已完成"]'],
+        { visibleOnly: false },
+      );
+      if (hotBadge?.fromHotPatch) {
+        const label = hotBadge.element.getAttribute('aria-label') ?? '';
+        if (label.includes('已完成')) return true;
+        if (label.includes('未完成')) return false;
+      }
+
+      const badgeState = evaluateChaoxingBadgeElements(getScopedBadgeDocs(videoDoc));
+      if (badgeState === 'unfinished') return false;
+      if (badgeState === 'completed') return true;
+    }
+
     return Boolean(video && Number.isFinite(video.duration) && video.duration > 0 && video.ended);
+  }
+
+  private pauseOtherVideos(activeVideo: HTMLVideoElement): void {
+    const docs = getSameOriginDocuments(document, 5);
+    for (const entry of docs) {
+      const videos = Array.from(entry.doc.querySelectorAll('video')) as HTMLVideoElement[];
+      for (const v of videos) {
+        if (v !== activeVideo && !v.paused) {
+          try {
+            v.pause();
+          } catch {
+            // Ignore pause failures
+          }
+        }
+      }
+    }
   }
 
   async handleVideo(options: VideoHandleOptions): Promise<AdapterTaskResult> {
@@ -770,24 +980,86 @@ export class ChaoxingAdapter implements ILearningAdapter {
       'video',
     ];
 
-    let videoHit = await waitForCondition(
+    let earliestSlotWaitStart: number | null = null;
+
+    const resolved = await waitForCondition<{
+      hit: { element: Element; doc: Document; framePath: number[]; fromHotPatch: boolean };
+      slot?: ChaoxingVideoSlot;
+      totalSlots: number;
+    }>(
       async () => {
-        const docs = getSameOriginDocuments(document, 5);
-        for (const entry of docs) {
-          const candidate = entry.doc.querySelector(
-            'video#video_html5_api, video.vjs-tech, #video video, video',
+        const slots = collectChaoxingVideoSlots(document);
+
+        if (slots.length > 0) {
+          const unfinishedSlots = slots.filter(
+            (slot) =>
+              evaluateVideoSlotCompletion(slot, {
+                totalSlots: slots.length,
+                completedVideos: this.completedVideoElements,
+                skippedVideos: this.skippedVideoElements,
+              }) !== 'completed',
           );
-          if (
-            candidate &&
-            isElementVisible(candidate) &&
-            !(await this.isVideoTaskCompleted(entry.doc))
-          ) {
-            return {
-              element: candidate,
-              doc: entry.doc,
-              framePath: entry.framePath,
-              fromHotPatch: false,
-            };
+
+          if (unfinishedSlots.length === 0) {
+            const firstWithVideo = slots.find((s) => s.video !== null && s.videoDoc !== null);
+            if (firstWithVideo?.video && firstWithVideo.videoDoc) {
+              return {
+                hit: {
+                  element: firstWithVideo.video,
+                  doc: firstWithVideo.videoDoc,
+                  framePath: firstWithVideo.framePath,
+                  fromHotPatch: false,
+                },
+                slot: firstWithVideo,
+                totalSlots: slots.length,
+              };
+            }
+          } else {
+            const earliestUnfinished = unfinishedSlots[0]!;
+            if (earliestUnfinished.video && earliestUnfinished.videoDoc) {
+              return {
+                hit: {
+                  element: earliestUnfinished.video,
+                  doc: earliestUnfinished.videoDoc,
+                  framePath: earliestUnfinished.framePath,
+                  fromHotPatch: false,
+                },
+                slot: earliestUnfinished,
+                totalSlots: slots.length,
+              };
+            }
+
+            // 最早的未完成视频槽位尚未挂载 <video>（常见于懒加载或慢网），滚动到可视区域并等待，严禁跳播第二个视频
+            if (earliestSlotWaitStart === null) {
+              earliestSlotWaitStart = Date.now();
+            }
+            const scrollTarget = earliestUnfinished.attachmentEl ?? earliestUnfinished.iframeEl;
+            try {
+              scrollTarget?.scrollIntoView({ behavior: 'auto', block: 'center' });
+            } catch {
+              // Ignore scroll errors
+            }
+
+            if (Date.now() - earliestSlotWaitStart < 8000) {
+              return null;
+            }
+
+            const mountedUnfinished = unfinishedSlots.find(
+              (s) => s.video !== null && s.videoDoc !== null,
+            );
+            if (mountedUnfinished?.video && mountedUnfinished.videoDoc) {
+              return {
+                hit: {
+                  element: mountedUnfinished.video,
+                  doc: mountedUnfinished.videoDoc,
+                  framePath: mountedUnfinished.framePath,
+                  fromHotPatch: false,
+                },
+                slot: mountedUnfinished,
+                totalSlots: slots.length,
+              };
+            }
+            return null;
           }
         }
 
@@ -800,17 +1072,18 @@ export class ChaoxingAdapter implements ILearningAdapter {
               tagName: hit.element.tagName,
             });
             await removeSelectorOverride('chaoxing.videoPlayer');
-            return await queryWithHotPatch('chaoxing.videoPlayer', fallbackVideoSelectors);
+            const retryHit = await queryWithHotPatch('chaoxing.videoPlayer', fallbackVideoSelectors);
+            return retryHit ? { hit: retryHit, totalSlots: slots.length } : null;
           }
           return null;
         }
-        return hit;
+        return { hit, totalSlots: slots.length };
       },
       15000,
       400,
     );
 
-    if (!videoHit) {
+    if (!resolved) {
       return {
         success: false,
         needsSelfHealing: true,
@@ -819,11 +1092,21 @@ export class ChaoxingAdapter implements ILearningAdapter {
       };
     }
 
+    const videoHit = resolved.hit;
+    const chosenSlot = resolved.slot;
+    const totalSlots = resolved.totalSlots;
+
     const video = videoHit.element as HTMLVideoElement;
     const videoDoc = videoHit.doc;
+    const effectiveTotalSlots = Math.max(totalSlots, 1);
 
-    const alreadyDone = await this.isVideoTaskCompleted(videoDoc);
+    const alreadyDone = await this.isVideoTaskCompleted(
+      videoDoc,
+      chosenSlot ?? undefined,
+      effectiveTotalSlots,
+    );
     if (alreadyDone) {
+      this.completedVideoElements.add(video);
       options.onHeartbeat?.(1, {
         currentTimeSec: video.duration || 0,
         durationSec: video.duration || 0,
@@ -834,6 +1117,21 @@ export class ChaoxingAdapter implements ILearningAdapter {
       return { success: true, message: '学习通视频任务点已完成，跳过播放' };
     }
 
+    this.pauseOtherVideos(video);
+    try {
+      (chosenSlot?.attachmentEl ?? video).scrollIntoView({ behavior: 'auto', block: 'center' });
+    } catch {
+      // Ignore scroll errors
+    }
+
+    logger.info(
+      `开始播放学习通视频 (${(chosenSlot?.index ?? 0) + 1}/${effectiveTotalSlots})`,
+      {
+        slotIndex: chosenSlot?.index ?? 0,
+        totalSlots: effectiveTotalSlots,
+      },
+    );
+
     const playHit = await queryWithHotPatch(
       'chaoxing.videoPlayButton',
       ['button.vjs-big-play-button', 'button.vjs-play-control'],
@@ -842,7 +1140,7 @@ export class ChaoxingAdapter implements ILearningAdapter {
     const muteTrigger = videoDoc.querySelector('button.vjs-mute-control');
 
     let cachedCompleted = false;
-    return await driveVideoPlayback({
+    const playResult = await driveVideoPlayback({
       video,
       videoDoc,
       playTrigger: playHit?.element,
@@ -850,11 +1148,36 @@ export class ChaoxingAdapter implements ILearningAdapter {
       options,
       isAlreadyCompleted: () => cachedCompleted,
       onTick: async () => {
+        const quizStatus = await handleChaoxingVideoQuiz(videoDoc);
+        if (quizStatus === 'solved') {
+          logger.info('已自动完成学习通视频内弹题并恢复播放');
+          return 'handled_popup';
+        }
+        if (quizStatus === 'unsolvable') {
+          logger.warn('学习通视频内弹题无法自动通过，自动跳过当前视频节点');
+          this.skippedVideoElements.add(video);
+          return 'skip';
+        }
         await this.dismissPopups();
-        cachedCompleted = await this.isVideoTaskCompleted(videoDoc);
+        cachedCompleted = await this.isVideoTaskCompleted(
+          videoDoc,
+          chosenSlot ?? undefined,
+          effectiveTotalSlots,
+        );
+        return 'continue';
       },
       logger,
     });
+
+    if (playResult.success) {
+      if (playResult.data?.skipped === true) {
+        this.skippedVideoElements.add(video);
+      } else {
+        this.completedVideoElements.add(video);
+      }
+    }
+
+    return playResult;
   }
 
   private getQuestionContainers(): FrameDocEntry[] {
@@ -1204,13 +1527,17 @@ export class ChaoxingAdapter implements ILearningAdapter {
   }
 
   async hasRemainingTasksOnCurrentPage(): Promise<boolean> {
-    const docs = getSameOriginDocuments(document, 5);
-    for (const entry of docs) {
-      const video = entry.doc.querySelector(
-        'video#video_html5_api, #video video, video.vjs-tech, video',
-      );
-      if (video && isElementVisible(video)) {
-        if (!(await this.isVideoTaskCompleted(entry.doc))) {
+    const slots = collectChaoxingVideoSlots(document);
+    for (const slot of slots) {
+      const status = evaluateVideoSlotCompletion(slot, {
+        totalSlots: slots.length,
+        completedVideos: this.completedVideoElements,
+        skippedVideos: this.skippedVideoElements,
+      });
+      if (status === 'unfinished') return true;
+      if (status === 'unknown') {
+        if (slots.length > 1) return true;
+        if (!slot.videoDoc || !(await this.isVideoTaskCompleted(slot.videoDoc, slot, slots.length))) {
           return true;
         }
       }

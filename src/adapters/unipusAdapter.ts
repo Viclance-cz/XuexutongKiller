@@ -22,6 +22,9 @@ import type {
 } from '@/types/contracts';
 import { gaussianDelay, humanClick, humanType, sleep } from '@/utils/humanize';
 import { createLogger } from '@/utils/logger';
+import { isUnipusStudyUrl } from '@/utils/platformUrls';
+
+export { isUnipusStudyUrl };
 
 const logger = createLogger('UnipusAdapter', { platform: 'unipus' });
 
@@ -44,39 +47,6 @@ function inferUnipusTaskTypeFromTitle(title: string): TaskType {
 
 export function isUnipusDiscussionText(text: string): boolean {
   return /全部评论|暂无任何评论|我来评论/.test(text);
-}
-
-export function isUnipusStudyUrl(url: string): boolean {
-  let hostname = '';
-  let pathname = url;
-  let hash = '';
-  try {
-    const parsed = new URL(url);
-    hostname = parsed.hostname.toLowerCase();
-    pathname = parsed.pathname.toLowerCase();
-    hash = parsed.hash.toLowerCase();
-  } catch {
-    const lower = url.toLowerCase();
-    pathname = lower;
-    hash = lower;
-  }
-
-  if (
-    hostname === 'sso.unipus.cn' ||
-    hostname === 'ucloud.unipus.cn' ||
-    /\/sso\/|\/cas-auth\/|\/login\b|\/portal\/|\/app\/cmgt\/|\/home\b/i.test(pathname)
-  ) {
-    return false;
-  }
-
-  if (hostname === 'ucontent.unipus.cn' || hostname.endsWith('.unipus.cn')) {
-    return (
-      /\/_pc_default\/|\/_explorationpc_default\/|\/pc\.html/i.test(pathname) ||
-      /#\/course|\/courseware\//i.test(hash)
-    );
-  }
-
-  return false;
 }
 
 const UNIPUS_QUIZ_CONTROL_SELECTOR = [

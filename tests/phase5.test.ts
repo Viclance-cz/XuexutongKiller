@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { PROVIDER_PRESETS, type FsmState } from '../src/types/contracts';
+import { evaluateConcurrencySlot } from '../src/background/service-worker';
+import { MAX_CONCURRENT_TABS, PROVIDER_PRESETS, type FsmState } from '../src/types/contracts';
 import {
   applyPresetToTextChannel,
   applyPresetToVisionChannel,
@@ -9,6 +10,7 @@ import {
   formatDurationClock,
   getFsmStateMeta,
   getPlatformLabel,
+  shouldAutoRenderOnStatusUpdate,
 } from '../src/ui/stateHelpers';
 import { createDefaultConfig } from '../src/utils/storage';
 
@@ -96,5 +98,102 @@ describe('UI stateHelpers', () => {
     expect(escapeHtml('<script>alert("x")</script>')).toBe(
       '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;',
     );
+  });
+
+  test('shouldAutoRenderOnStatusUpdate prevents wiping inputs during onboarding or editing', () => {
+    expect(
+      shouldAutoRenderOnStatusUpdate({
+        onboardingCompleted: false,
+        activeTab: 'dashboard',
+        isEditingFormControl: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldAutoRenderOnStatusUpdate({
+        onboardingCompleted: true,
+        activeTab: 'settings',
+        isEditingFormControl: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldAutoRenderOnStatusUpdate({
+        onboardingCompleted: true,
+        activeTab: 'dashboard',
+        isEditingFormControl: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldAutoRenderOnStatusUpdate({
+        onboardingCompleted: true,
+        activeTab: 'dashboard',
+        isEditingFormControl: false,
+      }),
+    ).toBe(true);
+  });
+});
+
+describe('Multi-tab concurrency cap', () => {
+  test('allows up to MAX_CONCURRENT_TABS (5) courses concurrently and rejects 6th', () => {
+    expect(MAX_CONCURRENT_TABS).toBe(5);
+    const now = Date.now();
+    const managedTabs = {
+      '101': { tabId: 101, platform: 'chaoxing' as const, autoResume: true, startedAt: now },
+      '102': { tabId: 102, platform: 'chaoxing' as const, autoResume: true, startedAt: now },
+      '103': { tabId: 103, platform: 'unipus' as const, autoResume: true, startedAt: now },
+    };
+    const tabStatuses = {
+      '104': {
+        state: 'VIDEO_PLAYING' as const,
+        platform: 'chaoxing' as const,
+        tabId: 104,
+        progress: { completedNodes: 0, totalNodes: 5 },
+        consecutiveHealingCount: 0,
+        updatedAt: now,
+      },
+      '105': {
+        state: 'IDLE' as const,
+        platform: 'unipus' as const,
+        tabId: 105,
+        progress: { completedNodes: 0, totalNodes: 5 },
+        consecutiveHealingCount: 0,
+        updatedAt: now,
+      },
+    };
+
+    // 4 active (101, 102, 103, 104), 105 is IDLE -> 5th slot allowed
+    const allow5 = evaluateConcurrencySlot({
+      managedTabs,
+      tabStatuses,
+      targetTabId: 105,
+      now,
+    });
+    expect(allow5.allowed).toBe(true);
+    expect(allow5.activeCount).toBe(4);
+
+    // Add 105 as active -> now 5 active, 106 rejected, but re-starting 101 allowed
+    const fullManaged = {
+      ...managedTabs,
+      '105': { tabId: 105, platform: 'unipus' as const, autoResume: true, startedAt: now },
+    };
+    const reject6 = evaluateConcurrencySlot({
+      managedTabs: fullManaged,
+      tabStatuses,
+      targetTabId: 106,
+      now,
+    });
+    expect(reject6.allowed).toBe(false);
+    expect(reject6.activeCount).toBe(5);
+    expect(reject6.reason).toContain('5');
+
+    const allowExisting = evaluateConcurrencySlot({
+      managedTabs: fullManaged,
+      tabStatuses,
+      targetTabId: 101,
+      now,
+    });
+    expect(allowExisting.allowed).toBe(true);
   });
 });

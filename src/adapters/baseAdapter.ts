@@ -337,7 +337,7 @@ export async function driveVideoPlayback(params: {
   muteTrigger?: Element | null;
   options: VideoHandleOptions;
   isAlreadyCompleted: () => boolean;
-  onTick?: () => Promise<void>;
+  onTick?: () => Promise<void | 'continue' | 'handled_popup' | 'skip'>;
   logger?: ILogger;
   forceMaxPlaybackRate?: boolean;
 }): Promise<AdapterTaskResult> {
@@ -393,7 +393,20 @@ export async function driveVideoPlayback(params: {
 
   while (!options.signal?.aborted) {
     if (onTick) {
-      await onTick();
+      const tickSignal = await onTick();
+      if (tickSignal === 'skip') {
+        return {
+          success: true,
+          message: '视频内弹题无法自动通过，已自动跳过该视频',
+          data: { skipped: true },
+        };
+      }
+      if (tickSignal === 'handled_popup') {
+        lastAdvanceAt = Date.now();
+        const { ratio: resumedRatio, info: resumedInfo } = buildVideoProgressInfo(video);
+        options.onHeartbeat?.(resumedRatio, resumedInfo);
+        await tryStartVideo(video, videoDoc, playTrigger);
+      }
     }
 
     if (forceMaxPlaybackRate && video.playbackRate < enforcedRate) {
